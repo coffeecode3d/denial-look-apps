@@ -9,7 +9,7 @@ the same icons, motion and typography.
 | App | Icon | What it does |
 | --- | --- | --- |
 | [`audio-share`](apps/audio-share) | <img src="docs/icons/audio-share.png" width="48" alt="Audio Share icon"> | Client for [Audio Share](https://github.com/mkckr0/audio-share): listens to a server's audio over the network, with MPRIS so Denial's media card and lock screen control it. |
-| [`calculator`](apps/calculator) | <img src="docs/icons/calculator.png" width="48" alt="Calculator icon"> | Calculator with a safe expression evaluator, live results, parentheses, percent and persistent history. |
+| [`calculator`](apps/calculator) | <img src="docs/icons/calculator.png" width="48" alt="Calculator icon"> | Exact scientific calculator with real and complex arithmetic, symbolic results, standard and scientific keypads, scrollable precision and persistent history. |
 | [`clockwork`](apps/clockwork) | <img src="docs/icons/clockwork.png" width="48" alt="Clockwork icon"> | Clocks, alarms with a background daemon, timer and stopwatch. |
 | [`files`](apps/files) | <img src="docs/icons/files.png" width="48" alt="Files icon"> | File manager for local folders, network shares and the trash, with thumbnails and a destination picker. |
 | [`gallery`](apps/gallery) | <img src="docs/icons/gallery.png" width="48" alt="Gallery icon"> | Photo gallery for the pictures in `~/Pictures`: albums, favorites, a full-screen viewer with pinch zoom and swipes, and a built-in editor with marker, pen, shapes, crop, rotate and copies. |
