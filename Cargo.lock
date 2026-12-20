@@ -641,6 +641,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "calculator-gpui"
+version = "0.1.0"
+dependencies = [
+ "denial-look",
+ "denial-look-gpui",
+ "gpui",
+ "gpui_platform",
+ "num-bigint",
+ "num-integer",
+ "num-traits",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "calloop"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1308,13 +1323,17 @@ dependencies = [
 name = "files-gpui"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
+ "async-io",
  "denial-look",
  "denial-look-gpui",
+ "futures-lite",
  "gpui",
  "gpui_platform",
  "image",
  "serde",
  "serde_json",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -1563,6 +1582,19 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "gallery-gpui"
+version = "0.1.0"
+dependencies = [
+ "denial-look",
+ "denial-look-gpui",
+ "gpui",
+ "gpui_platform",
+ "image",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4679,6 +4711,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06794f8f6c5c898b3275aebefa6b8a1cb24cd2c6c79397ab15774837a0bc5755"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "text-editor-gpui"
+version = "0.1.0"
+dependencies = [
+ "denial-look",
+ "denial-look-gpui",
+ "gpui",
+ "gpui_platform",
+ "serde",
+ "serde_json",
+ "unicode-segmentation",
 ]
 
 [[package]]
