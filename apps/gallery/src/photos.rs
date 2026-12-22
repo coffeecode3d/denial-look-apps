@@ -26,6 +26,10 @@ pub struct Photo {
     pub size: u64,
     /// Seconds since the Unix epoch.
     pub modified: Option<u64>,
+    /// Where a trashed photo came from, when it is in the trash.
+    pub original: Option<PathBuf>,
+    /// The `DeletionDate` text from a `.trashinfo` entry.
+    pub deleted: Option<String>,
 }
 
 impl Photo {
@@ -152,6 +156,8 @@ fn walk(
                 album: album.to_owned(),
                 size: metadata.len(),
                 modified,
+                original: None,
+                deleted: None,
             };
             let bucket = albums.entry(photo.album.clone()).or_insert((0, 0));
             bucket.0 += 1;

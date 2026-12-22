@@ -138,15 +138,20 @@ pub struct GalleryApp {
     root: PathBuf,
     pictures: PathBuf,
     photos: Vec<Photo>,
+    trash_photos: Vec<Photo>,
     albums: Vec<Album>,
     visible: Vec<usize>,
     loading: bool,
     error: Option<String>,
     generation: u64,
+    trash_generation: u64,
 
     /// `None` shows every album.
     album: Option<String>,
     favorites_only: bool,
+    viewing_trash: bool,
+    /// The top-level grid of albums, shown first on launch.
+    showing_albums: bool,
 
     list: ListState,
     /// Thumbnails made so far, by photo id, and the ones being made.
@@ -161,6 +166,12 @@ pub struct GalleryApp {
     info: Option<Info>,
     /// The trash confirmation sheet is up.
     confirm_trash: bool,
+    /// The empty-trash confirmation sheet is up.
+    confirm_empty_trash: bool,
+    /// The permanent-delete confirmation sheet is up.
+    confirm_purge: bool,
+    /// The options sheet is up.
+    options_open: bool,
     overlay: Option<Tween>,
     closing: Option<Tween>,
 
@@ -182,6 +193,8 @@ pub struct GalleryApp {
     /// A photo named on the command line, opened once the scan finds it.
     pending_open: Option<PathBuf>,
     page_spring: Spring,
+    /// Which way the current page slides in: into an album is 1, back is -1.
+    nav_dir: f32,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -227,13 +240,17 @@ impl GalleryApp {
             pictures: root.clone(),
             root,
             photos: Vec::new(),
+            trash_photos: Vec::new(),
             albums: Vec::new(),
             visible: Vec::new(),
             loading: true,
             error: None,
             generation: 0,
+            trash_generation: 0,
             album: None,
             favorites_only: false,
+            viewing_trash: false,
+            showing_albums: true,
             list: list_state(0),
             thumbs: HashMap::new(),
             pending: HashSet::new(),
@@ -243,6 +260,9 @@ impl GalleryApp {
             viewer_close: None,
             info: None,
             confirm_trash: false,
+            confirm_empty_trash: false,
+            confirm_purge: false,
+            options_open: false,
             overlay: None,
             closing: None,
             chips_scroll: gpui::ScrollHandle::new(),
@@ -255,10 +275,12 @@ impl GalleryApp {
             notice: None,
             pending_open,
             page_spring,
+            nav_dir: 0.0,
             _subscriptions: subscriptions,
         };
         window.focus(&view.focus_handle, cx);
         view.scan(cx);
+        view.scan_trash(cx);
         view.page_spring.set_target(1.0, Instant::now());
         view
     }
@@ -290,10 +312,22 @@ impl GalleryApp {
         3
     }
 
+    fn album_columns(&self) -> usize {
+        2
+    }
+
+    fn active_photos(&self) -> &[Photo] {
+        if self.viewing_trash {
+            &self.trash_photos
+        } else {
+            &self.photos
+        }
+    }
+
     fn photo_at(&self, visible_ix: usize) -> Option<&Photo> {
         self.visible
             .get(visible_ix)
-            .and_then(|&index| self.photos.get(index))
+            .and_then(|&index| self.active_photos().get(index))
     }
 
     /// Reads `~/Pictures` (or the folder given on the command line) in the
@@ -329,12 +363,16 @@ impl GalleryApp {
                 this.pictures = pictures;
                 this.refresh_visible();
                 if let Some(path) = this.pending_open.take()
-                    && let Some(index) = this
-                        .visible
-                        .iter()
-                        .position(|&ix| this.photos[ix].path == path)
+                    && let Some(index) = this.photos.iter().position(|photo| photo.path == path)
                 {
-                    this.open_viewer(index, cx);
+                    this.showing_albums = false;
+                    this.viewing_trash = false;
+                    this.album = None;
+                    this.favorites_only = false;
+                    this.refresh_visible();
+                    if let Some(visible_ix) = this.visible.iter().position(|&ix| ix == index) {
+                        this.open_viewer(visible_ix, cx);
+                    }
                 }
                 cx.notify();
             })
@@ -343,32 +381,111 @@ impl GalleryApp {
         .detach();
     }
 
+    fn scan_trash(&mut self, cx: &mut Context<Self>) {
+        self.trash_generation += 1;
+        let generation = self.trash_generation;
+        cx.spawn(async move |this, cx| {
+            let listed = cx.background_spawn(async { trash::list() }).await;
+            this.update(cx, |this, cx| {
+                if this.trash_generation != generation {
+                    return;
+                }
+                if let Ok(photos) = listed {
+                    this.trash_photos = photos;
+                    if this.viewing_trash {
+                        this.refresh_visible();
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Rebuilds what the grid shows from the album and favorites filters.
+    fn album_tile_count(&self) -> usize {
+        self.albums.len() + 1
+    }
+
     fn refresh_visible(&mut self) {
-        let album = self.album.clone();
-        let favorites_only = self.favorites_only;
-        let favorites = &self.settings.favorites;
-        self.visible = self
-            .photos
-            .iter()
-            .enumerate()
-            .filter(|(_, photo)| album.as_deref().is_none_or(|name| photo.album == name))
-            .filter(|(_, photo)| !favorites_only || favorites.contains(&photo.id()))
-            .map(|(index, _)| index)
-            .collect();
-        let rows = grid_rows(self.visible.len(), self.columns());
+        if self.viewing_trash {
+            self.visible = (0..self.trash_photos.len()).collect();
+        } else if self.showing_albums {
+            self.visible = (0..self.album_tile_count()).collect();
+        } else {
+            let album = self.album.clone();
+            let favorites_only = self.favorites_only;
+            let favorites = &self.settings.favorites;
+            self.visible = self
+                .photos
+                .iter()
+                .enumerate()
+                .filter(|(_, photo)| album.as_deref().is_none_or(|name| photo.album == name))
+                .filter(|(_, photo)| !favorites_only || favorites.contains(&photo.id()))
+                .map(|(index, _)| index)
+                .collect();
+        }
+        let columns = if self.showing_albums && !self.viewing_trash {
+            self.album_columns()
+        } else {
+            self.columns()
+        };
+        let rows = grid_rows(self.visible.len(), columns);
         self.list.reset(rows.max(1));
     }
 
-    fn select_album(&mut self, album: Option<String>, favorites: bool, cx: &mut Context<Self>) {
-        self.album = album;
-        self.favorites_only = favorites;
+    fn enter_page(&mut self, dir: f32) {
+        let now = Instant::now();
+        self.nav_dir = dir;
+        self.page_spring.jump(0.0);
+        self.page_spring.set_target(1.0, now);
+    }
+
+    fn show_albums(&mut self, cx: &mut Context<Self>) {
+        self.enter_page(-1.0);
+        self.showing_albums = true;
+        self.viewing_trash = false;
+        self.album = None;
+        self.favorites_only = false;
         self.clear_selection();
+        self.press = None;
+        self.suppressed = None;
         self.refresh_visible();
         cx.notify();
     }
 
+    fn select_album(&mut self, album: Option<String>, favorites: bool, cx: &mut Context<Self>) {
+        self.enter_page(1.0);
+        self.showing_albums = false;
+        self.viewing_trash = false;
+        self.album = album;
+        self.favorites_only = favorites;
+        self.clear_selection();
+        self.press = None;
+        self.suppressed = None;
+        self.refresh_visible();
+        cx.notify();
+    }
+
+    fn select_trash(&mut self, cx: &mut Context<Self>) {
+        self.enter_page(1.0);
+        self.showing_albums = false;
+        self.viewing_trash = true;
+        self.album = None;
+        self.favorites_only = false;
+        self.clear_selection();
+        self.press = None;
+        self.suppressed = None;
+        self.refresh_visible();
+        self.scan_trash(cx);
+        cx.notify();
+    }
+
     fn toggle_favorites(&mut self, cx: &mut Context<Self>) {
+        self.enter_page(1.0);
+        self.showing_albums = false;
+        self.viewing_trash = false;
         self.favorites_only = !self.favorites_only;
         self.clear_selection();
         self.refresh_visible();
@@ -406,7 +523,7 @@ impl GalleryApp {
     }
 
     fn selected_photos(&self) -> Vec<Photo> {
-        self.photos
+        self.active_photos()
             .iter()
             .filter(|photo| self.selection.contains(&photo.id()))
             .cloned()
@@ -432,7 +549,7 @@ impl GalleryApp {
     /// hold itself.
     fn press_at(&mut self, position: Point<gpui::Pixels>, cx: &mut Context<Self>) {
         self.suppressed = None;
-        if self.sheet_open() || self.viewer.is_some() {
+        if self.sheet_open() || self.viewer.is_some() || self.showing_albums {
             self.press = None;
             return;
         }
@@ -446,7 +563,7 @@ impl GalleryApp {
             self.press = None;
             return;
         };
-        if !self.photos.iter().any(|photo| photo.id() == id) {
+        if !self.active_photos().iter().any(|photo| photo.id() == id) {
             self.press = None;
             return;
         }
@@ -456,11 +573,13 @@ impl GalleryApp {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(hold).await;
             this.update(cx, |this, cx| {
+                let exists = this.active_photos().iter().any(|photo| photo.id() == id);
                 if this
                     .press
                     .as_ref()
                     .is_some_and(|(pressed, _)| *pressed == id)
-                    && this.photos.iter().any(|photo| photo.id() == id)
+                    && !this.showing_albums
+                    && exists
                 {
                     this.press = None;
                     this.suppressed = Some(id.clone());
@@ -562,10 +681,207 @@ impl GalleryApp {
             return;
         }
         self.info = None;
+        self.confirm_empty_trash = false;
+        self.confirm_purge = false;
         self.confirm_trash = true;
         self.overlay = Some(self.look.tween(motion::IN));
         self.closing = None;
         cx.notify();
+    }
+
+    fn ask_empty_trash(&mut self, cx: &mut Context<Self>) {
+        if self.trash_photos.is_empty() || self.sheet_open() {
+            return;
+        }
+        self.info = None;
+        self.confirm_trash = false;
+        self.confirm_purge = false;
+        self.confirm_empty_trash = true;
+        self.overlay = Some(self.look.tween(motion::IN));
+        self.closing = None;
+        cx.notify();
+    }
+
+    fn ask_purge(&mut self, cx: &mut Context<Self>) {
+        if self.selection.is_empty() || self.sheet_open() {
+            return;
+        }
+        self.info = None;
+        self.confirm_trash = false;
+        self.confirm_empty_trash = false;
+        self.confirm_purge = true;
+        self.overlay = Some(self.look.tween(motion::IN));
+        self.closing = None;
+        cx.notify();
+    }
+
+    fn restore_selected(&mut self, cx: &mut Context<Self>) {
+        let selected = self.selected_photos();
+        if selected.is_empty() {
+            return;
+        }
+        let ids: HashSet<String> = selected.iter().map(Photo::id).collect();
+        let count = ids.len();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { trash::restore(&selected) })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.clear_selection();
+                        this.press = None;
+                        this.suppressed = None;
+                        this.trash_photos.retain(|photo| !ids.contains(&photo.id()));
+                        for id in &ids {
+                            this.thumbs.remove(id);
+                            this.pending.remove(id);
+                        }
+                        this.refresh_visible();
+                        this.scan(cx);
+                        this.scan_trash(cx);
+                        this.flash(
+                            format!(
+                                "Restored {count} photo{}",
+                                if count == 1 { "" } else { "s" }
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        this.flash(format!("Couldn't restore: {error}"), cx);
+                        this.scan_trash(cx);
+                        this.scan(cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn purge_selected(&mut self, cx: &mut Context<Self>) {
+        let selected = self.selected_photos();
+        if selected.is_empty() {
+            return;
+        }
+        if self.sheet_open() && self.closing.is_none() {
+            self.closing = Some(self.look.tween(motion::OUT));
+            self.overlay = None;
+        }
+        let ids: HashSet<String> = selected.iter().map(Photo::id).collect();
+        let count = ids.len();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { trash::purge(&selected) })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.clear_selection();
+                        this.press = None;
+                        this.suppressed = None;
+                        this.trash_photos.retain(|photo| !ids.contains(&photo.id()));
+                        for id in &ids {
+                            this.thumbs.remove(id);
+                            this.pending.remove(id);
+                        }
+                        this.refresh_visible();
+                        this.flash(
+                            format!(
+                                "Deleted {count} photo{} permanently",
+                                if count == 1 { "" } else { "s" }
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        this.flash(format!("Couldn't delete: {error}"), cx);
+                        this.scan_trash(cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_options(&mut self, cx: &mut Context<Self>) {
+        if self.sheet_open() {
+            return;
+        }
+        self.options_open = true;
+        self.overlay = Some(self.look.tween(motion::IN));
+        self.closing = None;
+        cx.notify();
+    }
+
+    fn reset_default_editor(&mut self, cx: &mut Context<Self>) {
+        if self.options_open && self.closing.is_none() {
+            self.closing = Some(self.look.tween(motion::OUT));
+            self.overlay = None;
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async { portal::reset_default_editor().await })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(()) => this.flash("Default edit app reset", cx),
+                Err(error) => this.flash(format!("Couldn't reset: {error}"), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn empty_trash(&mut self, cx: &mut Context<Self>) {
+        if self.trash_photos.is_empty() {
+            return;
+        }
+        if self.sheet_open() && self.closing.is_none() {
+            self.closing = Some(self.look.tween(motion::OUT));
+            self.overlay = None;
+        }
+        let ids: Vec<String> = self.trash_photos.iter().map(Photo::id).collect();
+        let count = ids.len();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async { trash::empty() }).await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.clear_selection();
+                        this.trash_photos.clear();
+                        for id in &ids {
+                            this.thumbs.remove(id);
+                            this.pending.remove(id);
+                        }
+                        this.press = None;
+                        this.suppressed = None;
+                        this.refresh_visible();
+                        this.flash(
+                            format!(
+                                "Emptied Trash ({count} photo{})",
+                                if count == 1 { "" } else { "s" }
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        this.flash(format!("Couldn't empty Trash: {error}"), cx);
+                        this.scan_trash(cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn flash(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -624,6 +940,7 @@ impl GalleryApp {
                             this.album = None;
                         }
                         this.refresh_visible();
+                        this.scan_trash(cx);
                         this.flash(
                             format!(
                                 "Moved {count} photo{} to Trash",
@@ -696,6 +1013,9 @@ impl GalleryApp {
         self.viewer_close = None;
         self.info = None;
         self.confirm_trash = false;
+        self.confirm_empty_trash = false;
+        self.confirm_purge = false;
+        self.options_open = false;
         self.overlay = None;
         self.closing = None;
         self.press = None;
@@ -900,13 +1220,20 @@ impl GalleryApp {
         let dimensions = photos::dimensions(&photo.path);
         self.info = Some(Info { photo, dimensions });
         self.confirm_trash = false;
+        self.confirm_empty_trash = false;
+        self.confirm_purge = false;
+        self.options_open = false;
         self.overlay = Some(self.look.tween(motion::IN));
         self.closing = None;
         cx.notify();
     }
 
     fn sheet_open(&self) -> bool {
-        self.info.is_some() || self.confirm_trash
+        self.info.is_some()
+            || self.confirm_trash
+            || self.confirm_empty_trash
+            || self.confirm_purge
+            || self.options_open
     }
 
     fn appear(&self, now: Instant) -> f32 {
@@ -936,6 +1263,8 @@ impl GalleryApp {
             self.press = None;
             self.suppressed = None;
             cx.notify();
+        } else if self.viewing_trash || (self.album.is_some() && !self.showing_albums) {
+            self.show_albums(cx);
         } else {
             window.remove_window();
         }
@@ -949,6 +1278,9 @@ impl GalleryApp {
             self.overlay = None;
             self.info = None;
             self.confirm_trash = false;
+            self.confirm_empty_trash = false;
+            self.confirm_purge = false;
+            self.options_open = false;
         }
         if self.overlay.is_some_and(|tween| !tween.running(now)) {
             self.overlay = None;
@@ -1190,7 +1522,15 @@ impl GalleryApp {
     fn top_bar(&self, cx: &mut Context<Self>) -> Div {
         let selecting = self.selection_mode();
         let title: SharedString = if selecting {
-            "Select photos".into()
+            if self.viewing_trash {
+                "Select in Trash".into()
+            } else {
+                "Select photos".into()
+            }
+        } else if self.viewing_trash {
+            "Trash".into()
+        } else if self.showing_albums {
+            "Albums".into()
         } else if self.favorites_only && self.album.is_none() {
             "Favorites".into()
         } else if let Some(album) = &self.album {
@@ -1207,10 +1547,28 @@ impl GalleryApp {
             } else {
                 format!("{count} selected").into()
             }
-        } else if self.loading {
+        } else if self.loading && !self.viewing_trash {
             "Reading Pictures…".into()
         } else if let Some(error) = &self.error {
             error.clone().into()
+        } else if self.showing_albums {
+            format!(
+                "{} album{}",
+                self.albums.len(),
+                if self.albums.len() == 1 { "" } else { "s" }
+            )
+            .into()
+        } else if self.viewing_trash {
+            if self.visible.is_empty() {
+                "No recently deleted photos".into()
+            } else {
+                format!(
+                    "{} recently deleted photo{}",
+                    self.visible.len(),
+                    if self.visible.len() == 1 { "" } else { "s" }
+                )
+                .into()
+            }
         } else {
             format!(
                 "{} photo{}",
@@ -1279,13 +1637,20 @@ impl GalleryApp {
                 },
             ));
         } else {
-            bar = bar.child(self.icon_button_toggled(
-                "gallery-favorites",
-                Glyph::Builtin(Icon::Heart),
-                self.favorites_only,
-                cx,
-                |this, cx| this.toggle_favorites(cx),
-            ));
+            bar = bar
+                .child(self.icon_button_toggled(
+                    "gallery-favorites",
+                    Glyph::Builtin(Icon::Heart),
+                    self.favorites_only,
+                    cx,
+                    |this, cx| this.toggle_favorites(cx),
+                ))
+                .child(self.icon_button(
+                    "gallery-options",
+                    Glyph::Builtin(Icon::More),
+                    cx,
+                    |this, _, cx| this.open_options(cx),
+                ));
         }
         bar
     }
@@ -1305,17 +1670,26 @@ impl GalleryApp {
             .overflow_x_scroll()
             .overflow_y_hidden()
             .track_scroll(&self.chips_scroll);
+        if self.showing_albums && !self.viewing_trash {
+            return row;
+        }
         row = row.child(self.chip_button(
             "chip-all",
             "All",
-            self.album.is_none() && !self.favorites_only,
+            !self.showing_albums
+                && !self.viewing_trash
+                && self.album.is_none()
+                && !self.favorites_only,
             cx,
             |this, cx| this.select_album(None, false, cx),
         ));
         row = row.child(self.chip_button(
             "chip-favorites",
             "Favorites",
-            self.favorites_only && self.album.is_none(),
+            !self.showing_albums
+                && !self.viewing_trash
+                && self.favorites_only
+                && self.album.is_none(),
             cx,
             |this, cx| this.select_album(None, true, cx),
         ));
@@ -1325,7 +1699,10 @@ impl GalleryApp {
             .map(|album| (album.name.clone(), album.count))
             .collect();
         for (name, count) in albums {
-            let selected = self.album.as_deref() == Some(name.as_str()) && !self.favorites_only;
+            let selected = !self.showing_albums
+                && !self.viewing_trash
+                && self.album.as_deref() == Some(name.as_str())
+                && !self.favorites_only;
             let chosen = name.clone();
             row = row.child(self.chip_button(
                 format!("chip:{name}"),
@@ -1335,25 +1712,71 @@ impl GalleryApp {
                 move |this, cx| this.select_album(Some(chosen.clone()), false, cx),
             ));
         }
+        let trash_label = if self.trash_photos.is_empty() {
+            "Trash".to_owned()
+        } else {
+            format!("Trash  {}", self.trash_photos.len())
+        };
+        row = row.child(self.chip_button(
+            "chip-trash",
+            trash_label,
+            self.viewing_trash,
+            cx,
+            |this, cx| this.select_trash(cx),
+        ));
         row
     }
 
     fn content(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let enter = self.page_spring.value().clamp(0.0, 1.0);
         let select = self.select_spring.value().clamp(0.0, 1.0);
-        let top = self.triple() + CHIP_ROW + ISLAND_GAP;
-        let area = div()
+        let chip_space = if self.showing_albums || self.album.is_some() {
+            0.0
+        } else {
+            CHIP_ROW + ISLAND_GAP
+        };
+        let top = self.triple() + chip_space;
+        let pending = 1.0 - enter;
+        let dx = self.nav_dir * 26.0 * pending;
+        let dy = 10.0 * pending;
+        let mut area = div()
             .absolute()
-            .left_0()
-            .right_0()
-            .top(px(top + (1.0 - enter) * 10.0))
+            .left(px(dx))
+            .right(px(-dx))
+            .top(px(top + dy))
             .bottom(px(GESTURE_INSET
                 + INSET
                 + select * (SELECT_BAR + ISLAND_GAP)))
             .opacity(0.2 + 0.8 * enter);
         self.cell_bounds.borrow_mut().clear();
-        let view = cx.entity();
-        area.child(island_list(
+        if self.viewing_trash {
+            let can_empty = !self.trash_photos.is_empty();
+            area = area.flex().flex_col().child(
+                div()
+                    .flex_none()
+                    .px(px(CONTENT_EDGE))
+                    .pb(px(ISLAND_GAP))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .text_color(self.secondary())
+                            .child("Recently deleted photos"),
+                    )
+                    .child(self.trash_pill(
+                        "empty-trash",
+                        "Empty Trash",
+                        can_empty,
+                        cx,
+                        |this, cx| this.ask_empty_trash(cx),
+                    )),
+            );
+        }
+        let list = island_list(
             &self.list,
             &self.look,
             0.0,
@@ -1363,11 +1786,90 @@ impl GalleryApp {
                 if this.visible.is_empty() {
                     return Item::apart(this.empty_state(cx));
                 }
-                Item::apart(this.grid_row(row, cx))
+                if this.showing_albums {
+                    Item::apart(this.album_grid_row(row, cx))
+                } else {
+                    Item::apart(this.grid_row(row, cx))
+                }
             },
-        ))
-        .child(self.press_layer(view))
-        .into_any_element()
+        );
+        if self.viewing_trash {
+            let view = cx.entity();
+            area.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(list)
+                    .child(self.press_layer(view)),
+            )
+            .into_any_element()
+        } else if self.showing_albums {
+            area.child(list).into_any_element()
+        } else {
+            let view = cx.entity();
+            area.child(list)
+                .child(self.press_layer(view))
+                .into_any_element()
+        }
+    }
+
+    fn album_grid_row(&mut self, row: usize, cx: &mut Context<Self>) -> Div {
+        let columns = self.album_columns();
+        let start = row * columns;
+        if start >= self.visible.len() {
+            return div();
+        }
+        let end = (start + columns).min(self.visible.len());
+        let cells: Vec<AnyElement> = (start..end)
+            .map(|index| self.album_tile(index, cx).into_any_element())
+            .collect();
+        grid_row(columns, TILE_GAP, cells)
+    }
+
+    fn album_tile(&mut self, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        if index == self.albums.len() {
+            return self.trash_album_tile(cx);
+        }
+        let Some(album) = self.visible.get(index).and_then(|&ix| self.albums.get(ix)) else {
+            return div().id(("album-empty", index));
+        };
+        let name = album.name.clone();
+        let count = album.count;
+        let cover = self
+            .photos
+            .iter()
+            .find(|photo| photo.album == name)
+            .cloned();
+        let mut thumb = None;
+        if let Some(photo) = &cover {
+            self.ensure_thumb(photo, cx);
+            let id = photo.id();
+            thumb = self.thumbs.get(&id).cloned();
+        }
+        let fill = control_fill(&self.look);
+        let secondary = self.secondary();
+        let radius = px(TILE_RADIUS);
+        let chosen = name.clone();
+        let cover_view = if let Some(path) = thumb {
+            img(path)
+                .object_fit(ObjectFit::Cover)
+                .size_full()
+                .into_any_element()
+        } else {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(Icon::Photos, px(28.), secondary))
+                .into_any_element()
+        };
+        let label = format!("{count} photo{}", if count == 1 { "" } else { "s" });
+        self.album_card(name, label, cover_view, fill, secondary, radius)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_album(Some(chosen.clone()), false, cx);
+            }))
     }
 
     fn grid_row(&mut self, row: usize, cx: &mut Context<Self>) -> Div {
@@ -1381,6 +1883,104 @@ impl GalleryApp {
             .map(|index| self.tile(index, cx).into_any_element())
             .collect();
         grid_row(columns, TILE_GAP, cells)
+    }
+
+    fn trash_album_tile(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let count = self.trash_photos.len();
+        let fill = control_fill(&self.look);
+        let secondary = self.secondary();
+        let radius = px(TILE_RADIUS);
+        let cover = self.trash_photos.first().cloned();
+        let mut thumb = None;
+        if let Some(photo) = &cover {
+            self.ensure_thumb(photo, cx);
+            let id = photo.id();
+            thumb = self.thumbs.get(&id).cloned();
+        }
+        let cover_view = if let Some(path) = thumb {
+            let mut muted = div().size_full().relative();
+            muted = muted
+                .child(img(path).object_fit(ObjectFit::Cover).size_full())
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(denial_look_gpui::color(0x000000, 0.35)),
+                );
+            muted.into_any_element()
+        } else {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(denial_look_gpui::color(DESTRUCTIVE, 0.2))
+                .child(icon(Icon::Delete, px(32.), solid(DESTRUCTIVE)))
+                .into_any_element()
+        };
+        let label = if count == 0 {
+            "Empty".to_owned()
+        } else if count == 1 {
+            "1 photo".to_owned()
+        } else {
+            format!("{count} photos")
+        };
+        let mut card = self.album_card(
+            "Trash".to_owned(),
+            label,
+            cover_view,
+            fill,
+            secondary,
+            radius,
+        );
+        card = card.on_click(cx.listener(|this, _, _, cx| this.select_trash(cx)));
+        card
+    }
+
+    fn album_card(
+        &self,
+        name: String,
+        label: impl Into<SharedString>,
+        cover: AnyElement,
+        fill: Hsla,
+        secondary: Hsla,
+        radius: Pixels,
+    ) -> Stateful<Div> {
+        let label = label.into();
+        div()
+            .id(format!("album:{name}"))
+            .w_full()
+            .rounded(radius)
+            .overflow_hidden()
+            .bg(fill)
+            .cursor_pointer()
+            .active(|card| card.opacity(0.8))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .aspect_ratio(1.0)
+                    .overflow_hidden()
+                    .child(cover),
+            )
+            .child(
+                div()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(say(name)),
+                    )
+                    .child(div().text_size(px(11.)).text_color(secondary).child(label)),
+            )
     }
 
     fn tile(&mut self, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1512,6 +2112,20 @@ impl GalleryApp {
                 "Can't read Pictures",
                 error.as_str(),
                 Some("Retry"),
+            )
+        } else if self.viewing_trash {
+            (
+                Icon::Delete,
+                "Trash is empty",
+                "Photos you delete will show up here.",
+                None,
+            )
+        } else if self.showing_albums {
+            (
+                Icon::Photos,
+                "No albums yet",
+                "Folders with photos in your Pictures folder show up here.",
+                Some("Refresh"),
             )
         } else if self.favorites_only {
             (
@@ -1760,7 +2374,7 @@ impl GalleryApp {
                         div()
                             .text_size(px(12.))
                             .text_color(self.secondary())
-                            .child(say("You can restore them from Files › Trash.")),
+                            .child(say("You can restore them from Gallery › Trash.")),
                     ),
             )
             .child(
@@ -1782,6 +2396,172 @@ impl GalleryApp {
             .into_any_element()
     }
 
+    fn empty_trash_sheet(&self, cx: &mut Context<Self>) -> AnyElement {
+        let count = self.trash_photos.len();
+        self.sheet_body()
+            .flex()
+            .flex_col()
+            .gap(px(ISLAND_GAP))
+            .child(self.sheet_header("Empty Trash?", cx))
+            .child(
+                island(&self.look)
+                    .p(px(PAD))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .child(say(format!(
+                                "{count} photo{} in the Trash",
+                                if count == 1 { "" } else { "s" }
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(self.secondary())
+                            .child(say(
+                                "Everything in the Trash will be permanently deleted. This can't be undone.",
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        self.pill("empty-trash-cancel", "Cancel", false, cx, |this, window, cx| {
+                            this.close_sheet(window, cx)
+                        }),
+                    )
+                    .child(self.trash_pill(
+                        "empty-trash-confirm",
+                        "Empty Trash",
+                        true,
+                        cx,
+                        |this, cx| this.empty_trash(cx),
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn purge_sheet(&self, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self.selected_photos();
+        let count = selected.len();
+        let names: Vec<String> = selected
+            .iter()
+            .take(5)
+            .map(|photo| photo.name.clone())
+            .collect();
+        let extra = count.saturating_sub(names.len());
+        self.sheet_body()
+            .flex()
+            .flex_col()
+            .gap(px(ISLAND_GAP))
+            .child(self.sheet_header("Delete permanently?", cx))
+            .child(
+                island(&self.look)
+                    .p(px(PAD))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(div().text_size(px(14.)).child(say(format!(
+                        "{count} photo{}",
+                        if count == 1 { "" } else { "s" }
+                    ))))
+                    .children(names.into_iter().map(|name| {
+                        div()
+                            .text_size(px(13.))
+                            .text_color(self.secondary())
+                            .truncate()
+                            .child(name)
+                    }))
+                    .when(extra > 0, |card| {
+                        card.child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(self.secondary())
+                                .child(format!("and {extra} more")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(self.secondary())
+                            .child(say("This can't be undone.")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        self.pill("purge-cancel", "Cancel", false, cx, |this, window, cx| {
+                            this.close_sheet(window, cx)
+                        }),
+                    )
+                    .child(
+                        self.trash_pill("purge-confirm", "Delete", true, cx, |this, cx| {
+                            this.purge_selected(cx)
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn options_sheet(&self, cx: &mut Context<Self>) -> AnyElement {
+        self.sheet_body()
+            .flex()
+            .flex_col()
+            .gap(px(ISLAND_GAP))
+            .child(self.sheet_header("Options", cx))
+            .child(
+                island(&self.look)
+                    .p(px(PAD))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(say("Default edit app")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(self.secondary())
+                            .child(say(
+                                "Gallery remembers the editor you chose with Always. Reset it to see Open with again next time you tap Edit.",
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(self.pill(
+                        "options-done",
+                        "Done",
+                        false,
+                        cx,
+                        |this, window, cx| this.close_sheet(window, cx),
+                    ))
+                    .child(self.pill(
+                        "options-reset-editor",
+                        "Reset default editor",
+                        true,
+                        cx,
+                        |this, _, cx| this.reset_default_editor(cx),
+                    )),
+            )
+            .into_any_element()
+    }
+
     fn selection_bar(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let appear = self.select_spring.value().clamp(0.0, 1.0);
         if appear <= 0.005 {
@@ -1791,7 +2571,7 @@ impl GalleryApp {
         let visible_ids: Vec<String> = self
             .visible
             .iter()
-            .filter_map(|&ix| self.photos.get(ix).map(Photo::id))
+            .filter_map(|&ix| self.active_photos().get(ix).map(Photo::id))
             .collect();
         let all =
             !visible_ids.is_empty() && visible_ids.iter().all(|id| self.selection.contains(id));
@@ -1844,11 +2624,29 @@ impl GalleryApp {
                             .child(say(label)),
                     ),
                 )
-                .child(
-                    self.trash_pill("selection-trash", "Trash", count > 0, cx, |this, cx| {
-                        this.ask_trash(cx)
-                    }),
-                )
+                .when(self.viewing_trash, |bar| {
+                    bar.child(
+                        self.pill("selection-restore", "Restore", true, cx, |this, _, cx| {
+                            this.restore_selected(cx)
+                        }),
+                    )
+                    .child(self.trash_pill(
+                        "selection-purge",
+                        "Delete",
+                        count > 0,
+                        cx,
+                        |this, cx| this.ask_purge(cx),
+                    ))
+                })
+                .when(!self.viewing_trash, |bar| {
+                    bar.child(self.trash_pill(
+                        "selection-trash",
+                        "Trash",
+                        count > 0,
+                        cx,
+                        |this, cx| this.ask_trash(cx),
+                    ))
+                })
                 .child(
                     self.pill("selection-done", "Done", true, cx, |this, _, cx| {
                         this.clear_selection();
@@ -1861,6 +2659,18 @@ impl GalleryApp {
     }
 
     fn sheet_layer(&mut self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if self.options_open {
+            let body = self.options_sheet(cx);
+            return Some(self.modal(motion::DIM_ALPHA, body, "options-sheet", cx));
+        }
+        if self.confirm_purge {
+            let body = self.purge_sheet(cx);
+            return Some(self.modal(motion::DIM_ALPHA, body, "purge-sheet", cx));
+        }
+        if self.confirm_empty_trash {
+            let body = self.empty_trash_sheet(cx);
+            return Some(self.modal(motion::DIM_ALPHA, body, "empty-trash-sheet", cx));
+        }
         if self.confirm_trash {
             let body = self.trash_sheet(cx);
             return Some(self.modal(motion::DIM_ALPHA, body, "trash-sheet", cx));
@@ -2227,7 +3037,7 @@ impl Render for GalleryApp {
 
         let content = self.content(cx);
         let top = self.top_bar(cx);
-        let chips = self.chips(cx);
+        let chips = (!self.showing_albums && self.album.is_none()).then(|| self.chips(cx));
         let selection = self.selection_bar(cx);
         let viewer = self.viewer_layer(window, cx);
         let sheet = self.sheet_layer(cx);
@@ -2243,8 +3053,8 @@ impl Render for GalleryApp {
             .font(self.font.clone())
             .text_color(solid(self.look.palette.foreground))
             .child(content)
-            .child(top)
-            .child(chips);
+            .child(top);
+        root = root.when_some(chips, |root, chips| root.child(chips));
         root = root.when_some(selection, |root, bar| root.child(bar));
         root = root.when_some(viewer, |root, viewer| root.child(viewer));
         root.when_some(sheet, |root, sheet| root.child(sheet))

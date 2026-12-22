@@ -5,13 +5,18 @@ materials.
 
 <img src="../../docs/icons/gallery.png" width="72" alt="Gallery icon">
 
-- Browses the pictures in `~/Pictures` as a touch grid with albums, favorites,
-  a search field and a draggable row of filter chips.
+- Browses the pictures in `~/Pictures` starting with an album grid built from
+  the folders that contain pictures, plus All, Favorites and Trash views with
+  a draggable row of filter chips.
 - Full-screen viewer with pinch zoom, double-tap zoom, swipes between photos
   and a favorite toggle.
-- Hold-to-select mode for favoriting, copying, moving and trashing photos.
+- Hold-to-select mode in any album or in Trash: select several photos at once
+  to move them to Trash, or to restore or permanently delete several trashed
+  photos.
+- Trash view shows recently deleted pictures with an Empty Trash action.
 - Edit button in the viewer opens the system app chooser through the Desktop
   Portal, so you can pick an installed external editor for the picture.
+  Options next to Favorites can reset the remembered default edit app.
 
 ![Gallery](../../docs/screenshots/gallery.png)
 
