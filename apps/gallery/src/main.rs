@@ -87,6 +87,24 @@ struct Fling {
     dir: i32,
 }
 
+#[derive(Clone, Debug)]
+enum PinPurpose {
+    UnlockHidden,
+    SetPin,
+    ConfirmSetPin(String),
+    RemovePin,
+    ChangeCurrent,
+    ChangeNew,
+    ChangeConfirm(String),
+}
+
+#[derive(Clone, Debug)]
+struct PinPrompt {
+    purpose: PinPurpose,
+    entry: String,
+    error: Option<&'static str>,
+}
+
 /// The full-screen photo viewer.
 struct Viewer {
     /// The photo's place among the visible ones.
@@ -170,8 +188,16 @@ pub struct GalleryApp {
     confirm_empty_trash: bool,
     /// The permanent-delete confirmation sheet is up.
     confirm_purge: bool,
+    /// The delete-album-contents confirmation sheet is up.
+    confirm_delete_albums: bool,
+    /// The move-to-album sheet is up.
+    move_open: bool,
     /// The options sheet is up.
     options_open: bool,
+    /// Hidden albums are currently revealed for this session.
+    show_hidden: bool,
+    /// PIN prompt sheet, when one is up.
+    pin_prompt: Option<PinPrompt>,
     overlay: Option<Tween>,
     closing: Option<Tween>,
 
@@ -180,6 +206,8 @@ pub struct GalleryApp {
     /// Selected photos while choosing several to trash, by photo id.
     selecting: bool,
     selection: HashSet<String>,
+    /// Selected album names while choosing albums in the album grid.
+    album_selection: HashSet<String>,
     /// The tile under a finger, and when it went down: holding it selects.
     press: Option<(String, Instant)>,
     /// The tile a hold already selected: its click is not an open.
@@ -262,12 +290,17 @@ impl GalleryApp {
             confirm_trash: false,
             confirm_empty_trash: false,
             confirm_purge: false,
+            confirm_delete_albums: false,
+            move_open: false,
             options_open: false,
+            show_hidden: false,
+            pin_prompt: None,
             overlay: None,
             closing: None,
             chips_scroll: gpui::ScrollHandle::new(),
             selecting: false,
             selection: HashSet::new(),
+            album_selection: HashSet::new(),
             press: None,
             suppressed: None,
             select_spring,
@@ -361,6 +394,16 @@ impl GalleryApp {
                 this.photos = photos;
                 this.albums = albums;
                 this.pictures = pictures;
+                if let Some(album) = &this.album
+                    && !this.showing_albums
+                    && !this.viewing_trash
+                    && !this.favorites_only
+                    && !this.albums.iter().any(|candidate| &candidate.name == album)
+                {
+                    this.album = None;
+                    this.showing_albums = true;
+                    this.clear_selection();
+                }
                 this.refresh_visible();
                 if let Some(path) = this.pending_open.take()
                     && let Some(index) = this.photos.iter().position(|photo| photo.path == path)
@@ -404,15 +447,20 @@ impl GalleryApp {
     }
 
     /// Rebuilds what the grid shows from the album and favorites filters.
-    fn album_tile_count(&self) -> usize {
-        self.albums.len() + 1
-    }
-
     fn refresh_visible(&mut self) {
         if self.viewing_trash {
             self.visible = (0..self.trash_photos.len()).collect();
         } else if self.showing_albums {
-            self.visible = (0..self.album_tile_count()).collect();
+            self.visible = self
+                .albums
+                .iter()
+                .enumerate()
+                .filter(|(_, album)| {
+                    self.show_hidden || !self.settings.hidden_albums.contains(&album.name)
+                })
+                .map(|(index, _)| index)
+                .collect();
+            self.visible.push(self.albums.len());
         } else {
             let album = self.album.clone();
             let favorites_only = self.favorites_only;
@@ -507,11 +555,12 @@ impl GalleryApp {
     // -------------------------------------------------------- selection
 
     fn selection_mode(&self) -> bool {
-        self.selecting || !self.selection.is_empty()
+        self.selecting || !self.selection.is_empty() || !self.album_selection.is_empty()
     }
 
     fn clear_selection(&mut self) {
         self.selection.clear();
+        self.album_selection.clear();
         self.selecting = false;
     }
 
@@ -520,6 +569,49 @@ impl GalleryApp {
             self.selection.insert(id.to_owned());
         }
         self.selecting = true;
+    }
+
+    fn visible_album_names(&self) -> Vec<String> {
+        self.visible
+            .iter()
+            .filter_map(|&index| self.albums.get(index).map(|album| album.name.clone()))
+            .collect()
+    }
+
+    fn selected_albums(&self) -> Vec<String> {
+        self.albums
+            .iter()
+            .filter(|album| self.album_selection.contains(&album.name))
+            .map(|album| album.name.clone())
+            .collect()
+    }
+
+    fn album_selection_all_hidden(&self) -> bool {
+        let names = self.selected_albums();
+        !names.is_empty()
+            && names
+                .iter()
+                .all(|name| self.settings.hidden_albums.contains(name))
+    }
+
+    fn toggle_album_selected(&mut self, name: &str) {
+        if !self.album_selection.remove(name) {
+            self.album_selection.insert(name.to_owned());
+        }
+        self.selecting = true;
+    }
+
+    fn tap_album(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.press = None;
+        if self.suppressed.take().as_deref() == Some(name) {
+            return;
+        }
+        if self.selection_mode() {
+            self.toggle_album_selected(name);
+            cx.notify();
+        } else {
+            self.select_album(Some(name.to_owned()), false, cx);
+        }
     }
 
     fn selected_photos(&self) -> Vec<Photo> {
@@ -549,7 +641,7 @@ impl GalleryApp {
     /// hold itself.
     fn press_at(&mut self, position: Point<gpui::Pixels>, cx: &mut Context<Self>) {
         self.suppressed = None;
-        if self.sheet_open() || self.viewer.is_some() || self.showing_albums {
+        if self.sheet_open() || self.viewer.is_some() {
             self.press = None;
             return;
         }
@@ -563,7 +655,13 @@ impl GalleryApp {
             self.press = None;
             return;
         };
-        if !self.active_photos().iter().any(|photo| photo.id() == id) {
+        let album_mode = self.showing_albums;
+        if album_mode {
+            if !self.albums.iter().any(|album| album.name == id) {
+                self.press = None;
+                return;
+            }
+        } else if !self.active_photos().iter().any(|photo| photo.id() == id) {
             self.press = None;
             return;
         }
@@ -573,18 +671,26 @@ impl GalleryApp {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(hold).await;
             this.update(cx, |this, cx| {
-                let exists = this.active_photos().iter().any(|photo| photo.id() == id);
+                let exists = if album_mode {
+                    this.showing_albums && this.albums.iter().any(|album| album.name == id)
+                } else {
+                    !this.showing_albums
+                        && this.active_photos().iter().any(|photo| photo.id() == id)
+                };
                 if this
                     .press
                     .as_ref()
                     .is_some_and(|(pressed, _)| *pressed == id)
-                    && !this.showing_albums
                     && exists
                 {
                     this.press = None;
                     this.suppressed = Some(id.clone());
                     this.selecting = true;
-                    this.selection.insert(id);
+                    if album_mode {
+                        this.album_selection.insert(id);
+                    } else {
+                        this.selection.insert(id);
+                    }
                     cx.notify();
                 }
             })
@@ -680,6 +786,8 @@ impl GalleryApp {
         if self.selection.is_empty() || self.sheet_open() {
             return;
         }
+        self.confirm_delete_albums = false;
+        self.move_open = false;
         self.info = None;
         self.confirm_empty_trash = false;
         self.confirm_purge = false;
@@ -693,6 +801,8 @@ impl GalleryApp {
         if self.trash_photos.is_empty() || self.sheet_open() {
             return;
         }
+        self.confirm_delete_albums = false;
+        self.move_open = false;
         self.info = None;
         self.confirm_trash = false;
         self.confirm_purge = false;
@@ -706,6 +816,8 @@ impl GalleryApp {
         if self.selection.is_empty() || self.sheet_open() {
             return;
         }
+        self.confirm_delete_albums = false;
+        self.move_open = false;
         self.info = None;
         self.confirm_trash = false;
         self.confirm_empty_trash = false;
@@ -821,10 +933,7 @@ impl GalleryApp {
     }
 
     fn reset_default_editor(&mut self, cx: &mut Context<Self>) {
-        if self.options_open && self.closing.is_none() {
-            self.closing = Some(self.look.tween(motion::OUT));
-            self.overlay = None;
-        }
+        self.dismiss_sheet();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -833,6 +942,341 @@ impl GalleryApp {
             this.update(cx, |this, cx| match result {
                 Ok(()) => this.flash("Default edit app reset", cx),
                 Err(error) => this.flash(format!("Couldn't reset: {error}"), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn dismiss_sheet(&mut self) {
+        if self.sheet_open() && self.closing.is_none() {
+            self.closing = Some(self.look.tween(motion::OUT));
+            self.overlay = None;
+        }
+    }
+
+    fn ask_delete_albums(&mut self, cx: &mut Context<Self>) {
+        if self.album_selection.is_empty() || self.sheet_open() {
+            return;
+        }
+        self.info = None;
+        self.confirm_trash = false;
+        self.confirm_empty_trash = false;
+        self.confirm_purge = false;
+        self.confirm_delete_albums = true;
+        self.overlay = Some(self.look.tween(motion::IN));
+        self.closing = None;
+        cx.notify();
+    }
+
+    fn delete_selected_albums(&mut self, cx: &mut Context<Self>) {
+        let albums = self.selected_albums();
+        if albums.is_empty() {
+            self.clear_selection();
+            cx.notify();
+            return;
+        }
+        let names: HashSet<String> = albums.iter().cloned().collect();
+        let photos: Vec<Photo> = self
+            .photos
+            .iter()
+            .filter(|photo| names.contains(&photo.album))
+            .cloned()
+            .collect();
+        let paths: Vec<PathBuf> = photos.iter().map(|photo| photo.path.clone()).collect();
+        let ids: HashSet<String> = photos.iter().map(Photo::id).collect();
+        let photo_count = photos.len();
+        let album_count = albums.len();
+        self.dismiss_sheet();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { trash::trash(&paths) })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.clear_selection();
+                        this.press = None;
+                        this.suppressed = None;
+                        this.photos.retain(|photo| !ids.contains(&photo.id()));
+                        for id in &ids {
+                            this.thumbs.remove(id);
+                            this.pending.remove(id);
+                        }
+                        this.albums = photos::albums_for(&this.photos);
+                        this.refresh_visible();
+                        this.scan_trash(cx);
+                        this.flash(
+                            format!(
+                                "Moved {photo_count} photo{} from {album_count} album{} to Trash",
+                                if photo_count == 1 { "" } else { "s" },
+                                if album_count == 1 { "" } else { "s" }
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        this.flash(format!("Couldn't delete album contents: {error}"), cx);
+                        this.scan(cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn toggle_hidden_selected(&mut self, cx: &mut Context<Self>) {
+        let albums = self.selected_albums();
+        if albums.is_empty() {
+            return;
+        }
+        let unhide = self.album_selection_all_hidden();
+        for album in &albums {
+            if unhide {
+                self.settings.hidden_albums.remove(album);
+            } else {
+                self.settings.hidden_albums.insert(album.clone());
+            }
+        }
+        self.settings.save();
+        self.clear_selection();
+        self.press = None;
+        self.suppressed = None;
+        self.refresh_visible();
+        let count = albums.len();
+        self.flash(
+            format!(
+                "{} {count} album{}",
+                if unhide { "Unhid" } else { "Hid" },
+                if count == 1 { "" } else { "s" }
+            ),
+            cx,
+        );
+    }
+
+    fn toggle_show_hidden(&mut self, cx: &mut Context<Self>) {
+        if self.show_hidden {
+            self.show_hidden = false;
+            let current_hidden = self
+                .album
+                .as_ref()
+                .is_some_and(|album| self.settings.hidden_albums.contains(album));
+            if current_hidden {
+                self.show_albums(cx);
+            } else {
+                self.clear_selection();
+                self.refresh_visible();
+            }
+            self.dismiss_sheet();
+            self.flash("Hidden albums hidden", cx);
+            cx.notify();
+            return;
+        }
+        if self.settings.album_pin.is_some() {
+            self.open_pin(PinPurpose::UnlockHidden, cx);
+            return;
+        }
+        self.show_hidden = true;
+        self.clear_selection();
+        self.refresh_visible();
+        self.dismiss_sheet();
+        self.flash("Hidden albums shown", cx);
+        cx.notify();
+    }
+
+    fn open_pin(&mut self, purpose: PinPurpose, cx: &mut Context<Self>) {
+        self.info = None;
+        self.confirm_trash = false;
+        self.confirm_empty_trash = false;
+        self.confirm_purge = false;
+        self.confirm_delete_albums = false;
+        self.move_open = false;
+        self.options_open = false;
+        self.pin_prompt = Some(PinPrompt {
+            purpose,
+            entry: String::new(),
+            error: None,
+        });
+        self.overlay = Some(self.look.tween(motion::IN));
+        self.closing = None;
+        cx.notify();
+    }
+
+    fn pin_digit(&mut self, digit: char, cx: &mut Context<Self>) {
+        if self.closing.is_some() {
+            return;
+        }
+        let Some(prompt) = self.pin_prompt.as_mut() else {
+            return;
+        };
+        if prompt.entry.len() >= 4 {
+            return;
+        }
+        prompt.entry.push(digit);
+        prompt.error = None;
+        if prompt.entry.len() == 4 {
+            self.submit_pin(cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    fn pin_backspace(&mut self, cx: &mut Context<Self>) {
+        if self.closing.is_some() {
+            return;
+        }
+        if let Some(prompt) = self.pin_prompt.as_mut() {
+            prompt.entry.pop();
+            prompt.error = None;
+            cx.notify();
+        }
+    }
+
+    fn submit_pin(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.pin_prompt.clone() else {
+            return;
+        };
+        let entry = prompt.entry.clone();
+        match prompt.purpose {
+            PinPurpose::UnlockHidden => {
+                if self.settings.album_pin.as_deref() == Some(entry.as_str()) {
+                    self.pin_prompt = None;
+                    self.overlay = None;
+                    self.closing = None;
+                    self.show_hidden = true;
+                    self.clear_selection();
+                    self.refresh_visible();
+                    self.flash("Hidden albums shown", cx);
+                } else if let Some(prompt) = self.pin_prompt.as_mut() {
+                    prompt.entry.clear();
+                    prompt.error = Some("Wrong PIN. Try again.");
+                }
+            }
+            PinPurpose::SetPin => {
+                if let Some(prompt) = self.pin_prompt.as_mut() {
+                    prompt.purpose = PinPurpose::ConfirmSetPin(entry);
+                    prompt.entry.clear();
+                    prompt.error = None;
+                }
+            }
+            PinPurpose::ConfirmSetPin(first) => {
+                if entry == first {
+                    self.settings.album_pin = Some(first);
+                    self.settings.save();
+                    self.pin_prompt = None;
+                    self.overlay = None;
+                    self.closing = None;
+                    self.flash("Album PIN set", cx);
+                } else if let Some(prompt) = self.pin_prompt.as_mut() {
+                    prompt.purpose = PinPurpose::SetPin;
+                    prompt.entry.clear();
+                    prompt.error = Some("PINs didn't match. Try again.");
+                }
+            }
+            PinPurpose::RemovePin => {
+                if self.settings.album_pin.as_deref() == Some(entry.as_str()) {
+                    self.settings.album_pin = None;
+                    self.settings.save();
+                    self.pin_prompt = None;
+                    self.overlay = None;
+                    self.closing = None;
+                    self.flash("Album PIN removed", cx);
+                } else if let Some(prompt) = self.pin_prompt.as_mut() {
+                    prompt.entry.clear();
+                    prompt.error = Some("Wrong PIN. Try again.");
+                }
+            }
+            PinPurpose::ChangeCurrent => {
+                if self.settings.album_pin.as_deref() == Some(entry.as_str()) {
+                    if let Some(prompt) = self.pin_prompt.as_mut() {
+                        prompt.purpose = PinPurpose::ChangeNew;
+                        prompt.entry.clear();
+                        prompt.error = None;
+                    }
+                } else if let Some(prompt) = self.pin_prompt.as_mut() {
+                    prompt.entry.clear();
+                    prompt.error = Some("Wrong PIN. Try again.");
+                }
+            }
+            PinPurpose::ChangeNew => {
+                if let Some(prompt) = self.pin_prompt.as_mut() {
+                    prompt.purpose = PinPurpose::ChangeConfirm(entry);
+                    prompt.entry.clear();
+                    prompt.error = None;
+                }
+            }
+            PinPurpose::ChangeConfirm(first) => {
+                if entry == first {
+                    self.settings.album_pin = Some(first);
+                    self.settings.save();
+                    self.pin_prompt = None;
+                    self.overlay = None;
+                    self.closing = None;
+                    self.flash("Album PIN changed", cx);
+                } else if let Some(prompt) = self.pin_prompt.as_mut() {
+                    prompt.purpose = PinPurpose::ChangeNew;
+                    prompt.entry.clear();
+                    prompt.error = Some("PINs didn't match. Try again.");
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_move_sheet(&mut self, cx: &mut Context<Self>) {
+        if self.selection.is_empty() || self.sheet_open() {
+            return;
+        }
+        self.info = None;
+        self.confirm_trash = false;
+        self.confirm_empty_trash = false;
+        self.confirm_purge = false;
+        self.confirm_delete_albums = false;
+        self.move_open = true;
+        self.overlay = Some(self.look.tween(motion::IN));
+        self.closing = None;
+        cx.notify();
+    }
+
+    fn move_selected_to(&mut self, album: String, cx: &mut Context<Self>) {
+        let selected = self.selected_photos();
+        if selected.is_empty() {
+            return;
+        }
+        self.dismiss_sheet();
+        let destination = photos::album_dir(&self.pictures, &album);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { photos::move_to_album(&selected, &destination) })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(moved) if moved > 0 => {
+                        this.clear_selection();
+                        this.press = None;
+                        this.suppressed = None;
+                        this.scan(cx);
+                        this.flash(
+                            format!(
+                                "Moved {moved} photo{} to {album}",
+                                if moved == 1 { "" } else { "s" }
+                            ),
+                            cx,
+                        );
+                    }
+                    Ok(_) => {
+                        this.flash(format!("Those photos are already in {album}"), cx);
+                    }
+                    Err(error) => {
+                        this.flash(format!("Couldn't move: {error}"), cx);
+                        this.scan(cx);
+                    }
+                }
+                cx.notify();
             })
             .ok();
         })
@@ -1015,7 +1459,10 @@ impl GalleryApp {
         self.confirm_trash = false;
         self.confirm_empty_trash = false;
         self.confirm_purge = false;
+        self.confirm_delete_albums = false;
+        self.move_open = false;
         self.options_open = false;
+        self.pin_prompt = None;
         self.overlay = None;
         self.closing = None;
         self.press = None;
@@ -1222,7 +1669,10 @@ impl GalleryApp {
         self.confirm_trash = false;
         self.confirm_empty_trash = false;
         self.confirm_purge = false;
+        self.confirm_delete_albums = false;
+        self.move_open = false;
         self.options_open = false;
+        self.pin_prompt = None;
         self.overlay = Some(self.look.tween(motion::IN));
         self.closing = None;
         cx.notify();
@@ -1233,7 +1683,10 @@ impl GalleryApp {
             || self.confirm_trash
             || self.confirm_empty_trash
             || self.confirm_purge
+            || self.confirm_delete_albums
+            || self.move_open
             || self.options_open
+            || self.pin_prompt.is_some()
     }
 
     fn appear(&self, now: Instant) -> f32 {
@@ -1280,7 +1733,10 @@ impl GalleryApp {
             self.confirm_trash = false;
             self.confirm_empty_trash = false;
             self.confirm_purge = false;
+            self.confirm_delete_albums = false;
+            self.move_open = false;
             self.options_open = false;
+            self.pin_prompt = None;
         }
         if self.overlay.is_some_and(|tween| !tween.running(now)) {
             self.overlay = None;
@@ -1522,7 +1978,9 @@ impl GalleryApp {
     fn top_bar(&self, cx: &mut Context<Self>) -> Div {
         let selecting = self.selection_mode();
         let title: SharedString = if selecting {
-            if self.viewing_trash {
+            if self.showing_albums {
+                "Select albums".into()
+            } else if self.viewing_trash {
                 "Select in Trash".into()
             } else {
                 "Select photos".into()
@@ -1541,23 +1999,36 @@ impl GalleryApp {
         let subtitle: SharedString = if let Some((notice, _)) = &self.notice {
             notice.clone()
         } else if selecting {
-            let count = self.selection.len();
-            if count == 0 {
-                "Tap photos to choose".into()
+            if self.showing_albums {
+                let count = self.album_selection.len();
+                if count == 0 {
+                    "Tap albums to choose".into()
+                } else {
+                    format!(
+                        "{count} album{} selected",
+                        if count == 1 { "" } else { "s" }
+                    )
+                    .into()
+                }
             } else {
-                format!("{count} selected").into()
+                let count = self.selection.len();
+                if count == 0 {
+                    "Tap photos to choose".into()
+                } else {
+                    format!("{count} selected").into()
+                }
             }
         } else if self.loading && !self.viewing_trash {
             "Reading Pictures…".into()
         } else if let Some(error) = &self.error {
             error.clone().into()
         } else if self.showing_albums {
-            format!(
-                "{} album{}",
-                self.albums.len(),
-                if self.albums.len() == 1 { "" } else { "s" }
-            )
-            .into()
+            let albums = self
+                .visible
+                .iter()
+                .filter(|&&index| index < self.albums.len())
+                .count();
+            format!("{} album{}", albums, if albums == 1 { "" } else { "s" }).into()
         } else if self.viewing_trash {
             if self.visible.is_empty() {
                 "No recently deleted photos".into()
@@ -1578,7 +2049,10 @@ impl GalleryApp {
             .into()
         };
         let title_color = self.ink();
-        let subtitle_color = if self.notice.is_some() || (selecting && !self.selection.is_empty()) {
+        let subtitle_color = if self.notice.is_some()
+            || (selecting && !self.selection.is_empty())
+            || (selecting && !self.album_selection.is_empty())
+        {
             self.accent()
         } else if !selecting && self.error.is_some() {
             self.error_color()
@@ -1804,8 +2278,6 @@ impl GalleryApp {
                     .child(self.press_layer(view)),
             )
             .into_any_element()
-        } else if self.showing_albums {
-            area.child(list).into_any_element()
         } else {
             let view = cx.entity();
             area.child(list)
@@ -1828,7 +2300,7 @@ impl GalleryApp {
     }
 
     fn album_tile(&mut self, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
-        if index == self.albums.len() {
+        if self.visible.get(index) == Some(&self.albums.len()) {
             return self.trash_album_tile(cx);
         }
         let Some(album) = self.visible.get(index).and_then(|&ix| self.albums.get(ix)) else {
@@ -1836,6 +2308,7 @@ impl GalleryApp {
         };
         let name = album.name.clone();
         let count = album.count;
+        let hidden = self.settings.hidden_albums.contains(&name);
         let cover = self
             .photos
             .iter()
@@ -1865,11 +2338,43 @@ impl GalleryApp {
                 .child(icon(Icon::Photos, px(28.), secondary))
                 .into_any_element()
         };
-        let label = format!("{count} photo{}", if count == 1 { "" } else { "s" });
-        self.album_card(name, label, cover_view, fill, secondary, radius)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.select_album(Some(chosen.clone()), false, cx);
-            }))
+        let label = if hidden {
+            format!(
+                "Hidden · {count} photo{}",
+                if count == 1 { "" } else { "s" }
+            )
+        } else {
+            format!("{count} photo{}", if count == 1 { "" } else { "s" })
+        };
+        let selecting = self.selection_mode();
+        let selected = self.album_selection.contains(&name);
+        let select_scale = self.select_spring.value().clamp(0.0, 1.2);
+        let bounds_map = self.cell_bounds.clone();
+        let key = name.clone();
+        self.album_card(
+            name,
+            label,
+            cover_view,
+            fill,
+            secondary,
+            radius,
+            selected,
+            selecting,
+            select_scale,
+        )
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    bounds_map.borrow_mut().insert(key.clone(), bounds);
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.tap_album(&chosen, cx);
+        }))
     }
 
     fn grid_row(&mut self, row: usize, cx: &mut Context<Self>) -> Div {
@@ -1932,11 +2437,20 @@ impl GalleryApp {
             fill,
             secondary,
             radius,
+            false,
+            false,
+            0.0,
         );
-        card = card.on_click(cx.listener(|this, _, _, cx| this.select_trash(cx)));
+        card = card.on_click(cx.listener(|this, _, _, cx| {
+            if this.selection_mode() {
+                return;
+            }
+            this.select_trash(cx);
+        }));
         card
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn album_card(
         &self,
         name: String,
@@ -1945,10 +2459,16 @@ impl GalleryApp {
         fill: Hsla,
         secondary: Hsla,
         radius: Pixels,
+        selected: bool,
+        selecting: bool,
+        select_scale: f32,
     ) -> Stateful<Div> {
         let label = label.into();
-        div()
+        let accent = self.accent();
+        let on_accent = solid(self.look.on_accent);
+        let mut card = div()
             .id(format!("album:{name}"))
+            .relative()
             .w_full()
             .rounded(radius)
             .overflow_hidden()
@@ -1980,7 +2500,45 @@ impl GalleryApp {
                             .child(say(name)),
                     )
                     .child(div().text_size(px(11.)).text_color(secondary).child(label)),
-            )
+            );
+        if selected {
+            card = card.child(
+                div()
+                    .absolute()
+                    .top(px(1.5))
+                    .left(px(1.5))
+                    .right(px(1.5))
+                    .bottom(px(1.5))
+                    .rounded(px(TILE_RADIUS - 1.5))
+                    .border(px(2.5))
+                    .border_color(accent)
+                    .bg(denial_look_gpui::color(self.look.accent, 0.14)),
+            );
+        }
+        if selecting {
+            let scale = motion::APPEAR_FROM + (1.0 - motion::APPEAR_FROM) * select_scale;
+            let mut badge = div()
+                .absolute()
+                .top(px(6.))
+                .right(px(6.))
+                .size(px(24.0 * scale))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center();
+            if selected {
+                badge = badge
+                    .bg(accent)
+                    .child(icon(Icon::Read, px(14.0 * scale), on_accent));
+            } else {
+                badge = badge
+                    .bg(denial_look_gpui::color(0x000000, 0.32))
+                    .border(px(1.5))
+                    .border_color(denial_look_gpui::color(0xFFFFFF, 0.85));
+            }
+            card = card.child(badge);
+        }
+        card
     }
 
     fn tile(&mut self, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -2513,29 +3071,165 @@ impl GalleryApp {
     }
 
     fn options_sheet(&self, cx: &mut Context<Self>) -> AnyElement {
+        let hidden_count = self.settings.hidden_albums.len();
+        let pin_set = self.settings.album_pin.is_some();
+        let show_label = if self.show_hidden {
+            "Hide hidden albums"
+        } else {
+            "Show hidden albums"
+        };
+        let hidden_detail = format!(
+            "{hidden_count} hidden album{}. {}",
+            if hidden_count == 1 { "" } else { "s" },
+            if pin_set {
+                "A PIN is set for showing them."
+            } else {
+                "No PIN is set."
+            }
+        );
+        let edit_card = island(&self.look)
+            .p(px(PAD))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(say("Default edit app")),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(self.secondary())
+                    .child(say(
+                        "Gallery remembers the editor you chose with Always. Reset it to see Open with again next time you tap Edit.",
+                    )),
+            )
+            .child(self.pill(
+                "options-reset-editor",
+                "Reset default editor",
+                false,
+                cx,
+                |this, _, cx| this.reset_default_editor(cx),
+            ));
+        let mut hidden_card = island(&self.look)
+            .p(px(PAD))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(say("Hidden albums")),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(self.secondary())
+                    .child(say(hidden_detail)),
+            )
+            .child(self.pill(
+                "options-show-hidden",
+                show_label,
+                self.show_hidden,
+                cx,
+                |this, _, cx| this.toggle_show_hidden(cx),
+            ));
+        if pin_set {
+            hidden_card = hidden_card.child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(self.pill(
+                        "options-change-pin",
+                        "Change PIN",
+                        false,
+                        cx,
+                        |this, _, cx| this.open_pin(PinPurpose::ChangeCurrent, cx),
+                    ))
+                    .child(self.pill(
+                        "options-remove-pin",
+                        "Remove PIN",
+                        false,
+                        cx,
+                        |this, _, cx| this.open_pin(PinPurpose::RemovePin, cx),
+                    )),
+            );
+        } else {
+            hidden_card = hidden_card.child(self.pill(
+                "options-set-pin",
+                "Set album PIN",
+                false,
+                cx,
+                |this, _, cx| this.open_pin(PinPurpose::SetPin, cx),
+            ));
+        }
         self.sheet_body()
             .flex()
             .flex_col()
             .gap(px(ISLAND_GAP))
             .child(self.sheet_header("Options", cx))
+            .child(edit_card)
+            .child(hidden_card)
+            .child(div().flex().justify_end().child(self.pill(
+                "options-done",
+                "Done",
+                true,
+                cx,
+                |this, window, cx| this.close_sheet(window, cx),
+            )))
+            .into_any_element()
+    }
+
+    fn delete_albums_sheet(&self, cx: &mut Context<Self>) -> AnyElement {
+        let albums = self.selected_albums();
+        let album_count = albums.len();
+        let photo_count = self
+            .photos
+            .iter()
+            .filter(|photo| albums.iter().any(|name| name == &photo.album))
+            .count();
+        let names: Vec<String> = albums.iter().take(5).cloned().collect();
+        let extra = album_count.saturating_sub(names.len());
+        self.sheet_body()
+            .flex()
+            .flex_col()
+            .gap(px(ISLAND_GAP))
+            .child(self.sheet_header("Delete album contents?", cx))
             .child(
                 island(&self.look)
                     .p(px(PAD))
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(
+                    .child(div().text_size(px(14.)).child(say(format!(
+                        "{album_count} album{} · {photo_count} photo{}",
+                        if album_count == 1 { "" } else { "s" },
+                        if photo_count == 1 { "" } else { "s" }
+                    ))))
+                    .children(names.into_iter().map(|name| {
                         div()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(say("Default edit app")),
-                    )
+                            .text_size(px(13.))
+                            .text_color(self.secondary())
+                            .truncate()
+                            .child(name)
+                    }))
+                    .when(extra > 0, |card| {
+                        card.child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(self.secondary())
+                                .child(format!("and {extra} more")),
+                        )
+                    })
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(self.secondary())
                             .child(say(
-                                "Gallery remembers the editor you chose with Always. Reset it to see Open with again next time you tap Edit.",
+                                "The folders stay in Pictures. Their photos move to Trash.",
                             )),
                     ),
             )
@@ -2545,20 +3239,211 @@ impl GalleryApp {
                     .justify_end()
                     .gap(px(8.))
                     .child(self.pill(
-                        "options-done",
-                        "Done",
+                        "albums-delete-cancel",
+                        "Cancel",
                         false,
                         cx,
                         |this, window, cx| this.close_sheet(window, cx),
                     ))
-                    .child(self.pill(
-                        "options-reset-editor",
-                        "Reset default editor",
+                    .child(self.trash_pill(
+                        "albums-delete-confirm",
+                        "Delete",
                         true,
                         cx,
-                        |this, _, cx| this.reset_default_editor(cx),
+                        |this, cx| this.delete_selected_albums(cx),
                     )),
             )
+            .into_any_element()
+    }
+
+    fn move_sheet(&self, cx: &mut Context<Self>) -> AnyElement {
+        let selected_count = self.selection.len();
+        let current = if !self.showing_albums && !self.viewing_trash {
+            self.album.clone()
+        } else {
+            None
+        };
+        let destinations: Vec<(String, usize)> = self
+            .albums
+            .iter()
+            .filter(|album| self.show_hidden || !self.settings.hidden_albums.contains(&album.name))
+            .filter(|album| current.as_deref() != Some(album.name.as_str()))
+            .map(|album| (album.name.clone(), album.count))
+            .collect();
+        let title = format!(
+            "Move {selected_count} photo{} to",
+            if selected_count == 1 { "" } else { "s" }
+        );
+        let mut body = self
+            .sheet_body()
+            .flex()
+            .flex_col()
+            .gap(px(ISLAND_GAP))
+            .child(self.sheet_header(title, cx));
+        if destinations.is_empty() {
+            body = body.child(island(&self.look).p(px(PAD)).child(say(
+                "No other albums yet. Make another folder with photos in Pictures first.",
+            )));
+        } else {
+            let mut rows = div()
+                .id("move-albums")
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .max_h(px(460.))
+                .overflow_y_scroll();
+            for (name, count) in destinations {
+                let target = name.clone();
+                let shown = name.clone();
+                rows = rows.child(
+                    div()
+                        .id(format!("move-to:{name}"))
+                        .w_full()
+                        .h(px(50.))
+                        .flex_none()
+                        .px(px(14.))
+                        .rounded(px(12.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .bg(control_fill(&self.look))
+                        .cursor_pointer()
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .truncate()
+                                .child(say(shown)),
+                        )
+                        .child(div().text_size(px(11.)).text_color(self.secondary()).child(
+                            format!("{count} photo{}", if count == 1 { "" } else { "s" }),
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.move_selected_to(target.clone(), cx)
+                        })),
+                );
+            }
+            body = body.child(rows);
+        }
+        body.into_any_element()
+    }
+
+    fn pin_sheet(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(prompt) = self.pin_prompt.as_ref() else {
+            return div().into_any_element();
+        };
+        let (title, detail) = match &prompt.purpose {
+            PinPurpose::UnlockHidden => {
+                ("Enter PIN", "Enter your album PIN to show hidden albums.")
+            }
+            PinPurpose::SetPin | PinPurpose::ChangeNew => (
+                "Set album PIN",
+                "Choose a 4-digit PIN for Show hidden albums.",
+            ),
+            PinPurpose::ConfirmSetPin(_) | PinPurpose::ChangeConfirm(_) => {
+                ("Confirm PIN", "Enter the same 4-digit PIN again.")
+            }
+            PinPurpose::RemovePin => ("Remove album PIN", "Enter your current PIN to remove it."),
+            PinPurpose::ChangeCurrent => ("Change album PIN", "Enter your current PIN first."),
+        };
+        let mut dots = div().flex().items_center().gap(px(12.));
+        for ix in 0..4 {
+            let dot = div().size(px(14.)).rounded_full();
+            dots = dots.child(if ix < prompt.entry.len() {
+                dot.bg(self.accent())
+            } else {
+                dot.bg(control_fill(&self.look))
+            });
+        }
+        let mut card = island(&self.look)
+            .p(px(PAD))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(12.))
+            .child(dots);
+        if let Some(error) = prompt.error {
+            card = card.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(self.error_color())
+                    .child(say(error)),
+            );
+        } else {
+            card = card.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(self.secondary())
+                    .text_center()
+                    .child(say(detail)),
+            );
+        }
+        let mut pad = div().flex().flex_col().items_center().gap(px(10.));
+        for row in [["1", "2", "3"], ["4", "5", "6"], ["7", "8", "9"]] {
+            let mut line = div().flex().justify_center().gap(px(18.));
+            for label in row {
+                let digit = label.chars().next().unwrap_or('0');
+                line = line.child(
+                    div()
+                        .id(format!("pin-key-{label}"))
+                        .size(px(62.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(control_fill(&self.look))
+                        .cursor_pointer()
+                        .text_size(px(22.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(say(label))
+                        .on_click(cx.listener(move |this, _, _, cx| this.pin_digit(digit, cx))),
+                );
+            }
+            pad = pad.child(line);
+        }
+        pad = pad.child(
+            div()
+                .flex()
+                .justify_center()
+                .gap(px(18.))
+                .child(div().size(px(62.)))
+                .child(
+                    div()
+                        .id("pin-key-0")
+                        .size(px(62.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(control_fill(&self.look))
+                        .cursor_pointer()
+                        .text_size(px(22.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(say("0"))
+                        .on_click(cx.listener(|this, _, _, cx| this.pin_digit('0', cx))),
+                )
+                .child(
+                    div()
+                        .id("pin-backspace")
+                        .size(px(62.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(control_fill(&self.look))
+                        .cursor_pointer()
+                        .child(icon(Icon::Backspace, px(24.), self.ink()))
+                        .on_click(cx.listener(|this, _, _, cx| this.pin_backspace(cx))),
+                ),
+        );
+        self.sheet_body()
+            .flex()
+            .flex_col()
+            .gap(px(ISLAND_GAP))
+            .child(self.sheet_header(title, cx))
+            .child(card)
+            .child(pad)
             .into_any_element()
     }
 
@@ -2566,6 +3451,93 @@ impl GalleryApp {
         let appear = self.select_spring.value().clamp(0.0, 1.0);
         if appear <= 0.005 {
             return None;
+        }
+        let rise = (1.0 - appear) * motion::BOTTOM_TRAVEL;
+        if self.showing_albums {
+            let count = self.album_selection.len();
+            let visible_names = self.visible_album_names();
+            let all = !visible_names.is_empty()
+                && visible_names
+                    .iter()
+                    .all(|name| self.album_selection.contains(name));
+            let label: SharedString = if count == 0 {
+                "Tap albums to choose".into()
+            } else {
+                format!(
+                    "{count} album{} selected",
+                    if count == 1 { "" } else { "s" }
+                )
+                .into()
+            };
+            let hide_label = if self.album_selection_all_hidden() {
+                "Unhide"
+            } else {
+                "Hide"
+            };
+            return Some(
+                glass_group(&self.look)
+                    .id("selection-bar")
+                    .absolute()
+                    .left(px(INSET))
+                    .right(px(INSET))
+                    .bottom(px(GESTURE_INSET + INSET - rise))
+                    .h(px(SELECT_BAR))
+                    .px(px(8.))
+                    .opacity(appear)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(self.pill(
+                        "selection-all",
+                        if all { "None" } else { "All" },
+                        false,
+                        cx,
+                        move |this, _, cx| {
+                            if all {
+                                this.album_selection.clear();
+                            } else {
+                                for name in &visible_names {
+                                    this.album_selection.insert(name.clone());
+                                }
+                            }
+                            this.selecting = true;
+                            cx.notify();
+                        },
+                    ))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(if count > 0 {
+                                    self.accent()
+                                } else {
+                                    self.secondary()
+                                })
+                                .truncate()
+                                .child(say(label)),
+                        ),
+                    )
+                    .child(
+                        self.pill("selection-hide", hide_label, false, cx, |this, _, cx| {
+                            this.toggle_hidden_selected(cx)
+                        }),
+                    )
+                    .child(self.trash_pill(
+                        "selection-album-delete",
+                        "Delete",
+                        count > 0,
+                        cx,
+                        |this, cx| this.ask_delete_albums(cx),
+                    ))
+                    .child(
+                        self.pill("selection-done", "Done", true, cx, |this, _, cx| {
+                            this.clear_selection();
+                            this.press = None;
+                            this.suppressed = None;
+                            cx.notify();
+                        }),
+                    ),
+            );
         }
         let count = self.selection.len();
         let visible_ids: Vec<String> = self
@@ -2575,7 +3547,6 @@ impl GalleryApp {
             .collect();
         let all =
             !visible_ids.is_empty() && visible_ids.iter().all(|id| self.selection.contains(id));
-        let rise = (1.0 - appear) * motion::BOTTOM_TRAVEL;
         let label: SharedString = if count == 0 {
             "Tap photos to choose".into()
         } else {
@@ -2593,7 +3564,7 @@ impl GalleryApp {
                 .opacity(appear)
                 .flex()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(6.))
                 .child(self.pill(
                     "selection-all",
                     if all { "None" } else { "All" },
@@ -2639,7 +3610,12 @@ impl GalleryApp {
                     ))
                 })
                 .when(!self.viewing_trash, |bar| {
-                    bar.child(self.trash_pill(
+                    bar.child(
+                        self.pill("selection-move", "Move", false, cx, |this, _, cx| {
+                            this.open_move_sheet(cx)
+                        }),
+                    )
+                    .child(self.trash_pill(
                         "selection-trash",
                         "Trash",
                         count > 0,
@@ -2659,6 +3635,18 @@ impl GalleryApp {
     }
 
     fn sheet_layer(&mut self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if self.pin_prompt.is_some() {
+            let body = self.pin_sheet(cx);
+            return Some(self.modal(motion::DIM_ALPHA, body, "pin-sheet", cx));
+        }
+        if self.confirm_delete_albums {
+            let body = self.delete_albums_sheet(cx);
+            return Some(self.modal(motion::DIM_ALPHA, body, "albums-delete-sheet", cx));
+        }
+        if self.move_open {
+            let body = self.move_sheet(cx);
+            return Some(self.modal(motion::DIM_ALPHA, body, "move-sheet", cx));
+        }
         if self.options_open {
             let body = self.options_sheet(cx);
             return Some(self.modal(motion::DIM_ALPHA, body, "options-sheet", cx));

@@ -1,7 +1,7 @@
 # Maintainer: coffeecode3d
 # Prebuilt package; build with ../build-repo.sh after `cargo build --release`.
 pkgname=gallery-gpui
-pkgver=0.6.0
+pkgver=0.7.0
 pkgrel=1
 pkgdesc="Gallery for photos with albums, favorites and a full-screen viewer"
 arch=('aarch64')

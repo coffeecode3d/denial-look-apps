@@ -11,12 +11,17 @@ materials.
 - Full-screen viewer with pinch zoom, double-tap zoom, swipes between photos
   and a favorite toggle.
 - Hold-to-select mode in any album or in Trash: select several photos at once
-  to move them to Trash, or to restore or permanently delete several trashed
-  photos.
-- Trash view shows recently deleted pictures with an Empty Trash action.
+  to move them to other albums, move them to Trash, or restore or permanently
+  delete several trashed photos.
+- Hold-to-select mode on the album grid: hide or unhide albums, or delete an
+  album's photos while leaving its folder in `~/Pictures`.
+- Trash view shows recently deleted pictures with an Empty Trash action; the
+  Trash album itself cannot be selected on the album grid.
 - Edit button in the viewer opens the system app chooser through the Desktop
   Portal, so you can pick an installed external editor for the picture.
-  Options next to Favorites can reset the remembered default edit app.
+- Options next to Favorites can reset the remembered default edit app, show
+  hidden albums (optionally protected by a 4-digit PIN), and set, change or
+  remove that PIN.
 
 ![Gallery](../../docs/screenshots/gallery.png)
 

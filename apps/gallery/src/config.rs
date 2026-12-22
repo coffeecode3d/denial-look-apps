@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 pub struct Settings {
     /// Photos the user marked with the heart, by absolute path.
     pub favorites: BTreeSet<String>,
+    /// Album names hidden from the album grid unless Show hidden albums is on.
+    pub hidden_albums: BTreeSet<String>,
+    /// Optional 4-digit PIN required for Show hidden albums.
+    pub album_pin: Option<String>,
 }
 
 fn path() -> Option<PathBuf> {

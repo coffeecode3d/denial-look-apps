@@ -167,18 +167,31 @@ fn walk(
     }
 }
 
+/// The album name for pictures directly in `root`.
+pub fn root_album(root: &Path) -> String {
+    root.file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("Pictures")
+        .to_owned()
+}
+
+/// The folder for an album under `root`.
+pub fn album_dir(root: &Path, album: &str) -> PathBuf {
+    if album == root_album(root) {
+        root.to_path_buf()
+    } else {
+        root.join(album)
+    }
+}
+
 /// Reads `root` for pictures. Photos are ordered newest first; albums are
 /// the top-level folders (plus the root itself) ordered by their latest
 /// photo.
 pub fn scan(root: &Path) -> Library {
     let mut photos = Vec::new();
     let mut albums = BTreeMap::new();
-    let root_album = root
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("Pictures")
-        .to_owned();
+    let root_album = root_album(root);
     let mut error = None;
     if !root.is_dir() {
         error = Some(format!("{} is not a folder", root.display()));
@@ -229,6 +242,57 @@ pub fn albums_for(photos: &[Photo]) -> Vec<Album> {
     list.into_iter()
         .map(|(name, count, _)| Album { name, count })
         .collect()
+}
+
+/// Moves `photos` into `destination`, renaming if a file of the same name is
+/// already there. Returns how many actually moved. Blocks; call from the
+/// background executor.
+pub fn move_to_album(photos: &[Photo], destination: &Path) -> Result<usize, String> {
+    fs::create_dir_all(destination)
+        .map_err(|error| format!("{}: {error}", destination.display()))?;
+    let mut moved = 0;
+    let mut first_error = None;
+    for photo in photos {
+        if photo.path.parent() == Some(destination) {
+            continue;
+        }
+        let mut target = destination.join(&photo.name);
+        if target.exists() {
+            let stem = Path::new(&photo.name)
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or("photo");
+            let ext = Path::new(&photo.name)
+                .extension()
+                .and_then(|name| name.to_str())
+                .map(|ext| format!(".{ext}"))
+                .unwrap_or_default();
+            for number in 1.. {
+                let candidate = destination.join(format!("{stem} ({number}){ext}"));
+                if !candidate.exists() {
+                    target = candidate;
+                    break;
+                }
+            }
+        }
+        let result = match fs::rename(&photo.path, &target) {
+            Ok(()) => Ok(()),
+            Err(error) if error.raw_os_error() == Some(18) => fs::copy(&photo.path, &target)
+                .and_then(|_| fs::remove_file(&photo.path))
+                .map(|_| ()),
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(()) => moved += 1,
+            Err(error) => {
+                first_error.get_or_insert_with(|| format!("{}: {error}", target.display()));
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(moved),
+    }
 }
 
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
