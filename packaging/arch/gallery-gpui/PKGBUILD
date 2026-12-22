@@ -1,9 +1,9 @@
 # Maintainer: coffeecode3d
 # Prebuilt package; build with ../build-repo.sh after `cargo build --release`.
 pkgname=gallery-gpui
-pkgver=0.4.0
+pkgver=0.5.0
 pkgrel=1
-pkgdesc="Gallery for photos with albums, favorites, a full-screen viewer and editor"
+pkgdesc="Gallery for photos with albums, favorites and a full-screen viewer"
 arch=('aarch64')
 url="https://github.com/coffeecode3d/denial-look-apps"
 license=('GPL-3.0-or-later')

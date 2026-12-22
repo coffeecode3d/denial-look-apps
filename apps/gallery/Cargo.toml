@@ -13,3 +13,5 @@ gpui_platform = { workspace = true, features = ["wayland"] }
 image = { workspace = true, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
 serde.workspace = true
 serde_json.workspace = true
+futures-lite.workspace = true
+zbus.workspace = true

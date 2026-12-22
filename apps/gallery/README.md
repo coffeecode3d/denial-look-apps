@@ -10,13 +10,10 @@ materials.
 - Full-screen viewer with pinch zoom, double-tap zoom, swipes between photos
   and a favorite toggle.
 - Hold-to-select mode for favoriting, copying, moving and trashing photos.
-- Built-in image editor: marker, pen, rectangle, ellipse and arrow, a colour
-  palette with stroke widths, crop with handles, rotate, undo/redo and saving
-  the result as `<name>-edited.<ext>` next to the original.
+- Edit button in the viewer opens the system app chooser through the Desktop
+  Portal, so you can pick an installed external editor for the picture.
 
 ![Gallery](../../docs/screenshots/gallery.png)
-
-![Gallery editor](../../docs/screenshots/gallery-editor.png)
 
 ## Installing on a phone
 

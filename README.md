@@ -12,7 +12,7 @@ the same icons, motion and typography.
 | [`calculator`](apps/calculator) | <img src="docs/icons/calculator.png" width="48" alt="Calculator icon"> | Exact scientific calculator with real and complex arithmetic, symbolic results, standard and scientific keypads, scrollable precision and persistent history. |
 | [`clockwork`](apps/clockwork) | <img src="docs/icons/clockwork.png" width="48" alt="Clockwork icon"> | Clocks, alarms with a background daemon, timer and stopwatch. |
 | [`files`](apps/files) | <img src="docs/icons/files.png" width="48" alt="Files icon"> | File manager for local folders, network shares and the trash, with thumbnails and a destination picker. |
-| [`gallery`](apps/gallery) | <img src="docs/icons/gallery.png" width="48" alt="Gallery icon"> | Photo gallery for the pictures in `~/Pictures`: albums, favorites, a full-screen viewer with pinch zoom and swipes, and a built-in editor with marker, pen, shapes, crop, rotate and copies. |
+| [`gallery`](apps/gallery) | <img src="docs/icons/gallery.png" width="48" alt="Gallery icon"> | Photo gallery for the pictures in `~/Pictures`: albums, favorites, a full-screen viewer with pinch zoom and swipes, and an Edit button that opens the system app chooser for an external editor. |
 | [`text-editor`](apps/text-editor) | <img src="docs/icons/text-editor.png" width="48" alt="Text Editor icon"> | Code editor with syntax highlighting for 18 languages, line numbers, IME input, undo/redo and a built-in file browser. |
 | [`video-player`](apps/video-player) | <img src="docs/icons/video.png" width="48" alt="Video icon"> | Video player with a libmpv backend and a GPUI frontend: local files and network URLs, touch controls, scrubbing and preferences. |
 
@@ -22,9 +22,9 @@ the same icons, motion and typography.
 | --- | --- | --- |
 | <img src="docs/screenshots/launcher.png" width="220" alt="Launcher icons"> | <img src="docs/screenshots/audio-share.png" width="220" alt="Audio Share"> | <img src="docs/screenshots/clockwork.png" width="220" alt="Clockwork"> |
 
-| Files | Gallery | Gallery editor |
-| --- | --- | --- |
-| <img src="docs/screenshots/files.png" width="220" alt="Files"> | <img src="docs/screenshots/gallery.png" width="220" alt="Gallery"> | <img src="docs/screenshots/gallery-editor.png" width="220" alt="Gallery editor"> |
+| Files | Gallery |
+| --- | --- |
+| <img src="docs/screenshots/files.png" width="220" alt="Files"> | <img src="docs/screenshots/gallery.png" width="220" alt="Gallery"> |
 
 | Calculator | Text Editor |
 | --- | --- |

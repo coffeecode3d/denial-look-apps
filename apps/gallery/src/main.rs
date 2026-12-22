@@ -4,10 +4,9 @@
 //! materials.
 
 mod config;
-mod doc;
-mod editor;
 mod icons;
 mod photos;
+mod portal;
 mod trash;
 
 use std::cell::RefCell;
@@ -17,12 +16,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use config::Settings;
-use editor::Editor;
 use denial_look::mobile::{CONTENT_EDGE, GESTURE_INSET, GROUP_HEIGHT, ISLAND_GAP};
 use denial_look::palette::DESTRUCTIVE;
-use denial_look::{
-    INSET, Look, Spring, Tween, ease_in, ease_out_cubic, lerp, motion, springs,
-};
+use denial_look::{INSET, Look, Spring, Tween, ease_in, ease_out_cubic, lerp, motion, springs};
 use denial_look_gpui::{
     Icon, Item, backing, chip, control_fill, glass_group, grid_row, grid_rows, icon, island,
     island_list, list_state, modal_layer, modal_sheet, say, solid,
@@ -167,7 +163,6 @@ pub struct GalleryApp {
     confirm_trash: bool,
     overlay: Option<Tween>,
     closing: Option<Tween>,
-    editor: Option<Editor>,
 
     /// The album chip row's scroll position.
     chips_scroll: gpui::ScrollHandle,
@@ -250,7 +245,6 @@ impl GalleryApp {
             confirm_trash: false,
             overlay: None,
             closing: None,
-            editor: None,
             chips_scroll: gpui::ScrollHandle::new(),
             selecting: false,
             selection: HashSet::new(),
@@ -315,7 +309,9 @@ impl GalleryApp {
         self.error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let library = cx.background_spawn(async move { photos::scan(&root) }).await;
+            let library = cx
+                .background_spawn(async move { photos::scan(&root) })
+                .await;
             this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
@@ -436,7 +432,7 @@ impl GalleryApp {
     /// hold itself.
     fn press_at(&mut self, position: Point<gpui::Pixels>, cx: &mut Context<Self>) {
         self.suppressed = None;
-        if self.sheet_open() || self.viewer.is_some() || self.editor.is_some() {
+        if self.sheet_open() || self.viewer.is_some() {
             self.press = None;
             return;
         }
@@ -717,6 +713,24 @@ impl GalleryApp {
         cx.notify();
     }
 
+    /// Opens the system app chooser so the user can pick an external editor
+    /// for this picture.
+    fn edit_external(&mut self, photo: Photo, cx: &mut Context<Self>) {
+        let path = photo.path;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { portal::open_in_editor(&path).await })
+                .await;
+            if let Err(error) = result {
+                this.update(cx, |this, cx| {
+                    this.flash(format!("Couldn't edit: {error}"), cx)
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     /// Moves one photo over: -1 previous, 1 next, on the same slide a swipe
     /// makes.
     fn step(&mut self, delta: i32, cx: &mut Context<Self>) {
@@ -913,10 +927,6 @@ impl GalleryApp {
     }
 
     fn back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.is_some() {
-            self.editor_back(cx);
-            return;
-        }
         if self.sheet_open() {
             self.close_sheet(window, cx);
         } else if self.viewer.is_some() {
@@ -933,7 +943,6 @@ impl GalleryApp {
 
     /// Moves every animation on to `now` and settles the ones that finished.
     fn advance(&mut self, now: Instant) {
-        self.editor_advance(now);
         self.page_spring.advance(now);
         if self.closing.is_some_and(|tween| !tween.running(now)) {
             self.closing = None;
@@ -994,7 +1003,6 @@ impl GalleryApp {
 
     fn animating(&self, now: Instant) -> bool {
         !self.page_spring.at_rest()
-            || self.editor_animating(now)
             || !self.select_spring.at_rest()
             || self.press.is_some()
             || self.overlay.is_some_and(|tween| tween.running(now))
@@ -1139,10 +1147,12 @@ impl GalleryApp {
             .child(icon(Icon::Delete, px(17.), ink))
             .child(say(label));
         if enabled {
-            button = button.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                on(this, cx);
-                cx.notify();
-            }));
+            button = button
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    on(this, cx);
+                    cx.notify();
+                }));
         } else {
             button = button.opacity(0.4);
         }
@@ -1490,9 +1500,7 @@ impl GalleryApp {
                     .child(icons::icon(AppIcon::HeartFilled, px(12.), heart)),
             );
         }
-        cell.on_click(cx.listener(move |this, _, _, cx| {
-            this.tap_photo(&tap_id, index, cx)
-        }))
+        cell.on_click(cx.listener(move |this, _, _, cx| this.tap_photo(&tap_id, index, cx)))
     }
 
     fn empty_state(&self, cx: &mut Context<Self>) -> Div {
@@ -1604,9 +1612,12 @@ impl GalleryApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(say(title)),
             )
-            .child(self.icon_button("sheet-close", Glyph::Builtin(Icon::Close), cx, |this, window, cx| {
-                this.close_sheet(window, cx)
-            }))
+            .child(self.icon_button(
+                "sheet-close",
+                Glyph::Builtin(Icon::Close),
+                cx,
+                |this, window, cx| this.close_sheet(window, cx),
+            ))
     }
 
     fn info_row(&self, label: &'static str, value: impl Into<SharedString>) -> Div {
@@ -1697,9 +1708,11 @@ impl GalleryApp {
                         cx,
                         move |this, _, cx| this.toggle_favorite(&for_toggle, cx),
                     ))
-                    .child(self.pill("info-done", "Done", false, cx, |this, window, cx| {
-                        this.close_sheet(window, cx)
-                    })),
+                    .child(
+                        self.pill("info-done", "Done", false, cx, |this, window, cx| {
+                            this.close_sheet(window, cx)
+                        }),
+                    ),
             )
             .into_any_element()
     }
@@ -1707,7 +1720,11 @@ impl GalleryApp {
     fn trash_sheet(&self, cx: &mut Context<Self>) -> AnyElement {
         let selected = self.selected_photos();
         let count = selected.len();
-        let names: Vec<String> = selected.iter().take(5).map(|photo| photo.name.clone()).collect();
+        let names: Vec<String> = selected
+            .iter()
+            .take(5)
+            .map(|photo| photo.name.clone())
+            .collect();
         let extra = count.saturating_sub(names.len());
         self.sheet_body()
             .flex()
@@ -1720,14 +1737,10 @@ impl GalleryApp {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .child(say(format!(
-                                "{count} photo{}",
-                                if count == 1 { "" } else { "s" }
-                            ))),
-                    )
+                    .child(div().text_size(px(14.)).child(say(format!(
+                        "{count} photo{}",
+                        if count == 1 { "" } else { "s" }
+                    ))))
                     .children(names.into_iter().map(|name| {
                         div()
                             .text_size(px(13.))
@@ -1755,12 +1768,16 @@ impl GalleryApp {
                     .flex()
                     .justify_end()
                     .gap(px(8.))
-                    .child(self.pill("trash-cancel", "Cancel", false, cx, |this, window, cx| {
-                        this.close_sheet(window, cx)
-                    }))
-                    .child(self.trash_pill("trash-confirm", "Trash", true, cx, |this, cx| {
-                        this.trash_selected(cx)
-                    })),
+                    .child(
+                        self.pill("trash-cancel", "Cancel", false, cx, |this, window, cx| {
+                            this.close_sheet(window, cx)
+                        }),
+                    )
+                    .child(
+                        self.trash_pill("trash-confirm", "Trash", true, cx, |this, cx| {
+                            this.trash_selected(cx)
+                        }),
+                    ),
             )
             .into_any_element()
     }
@@ -1776,8 +1793,8 @@ impl GalleryApp {
             .iter()
             .filter_map(|&ix| self.photos.get(ix).map(Photo::id))
             .collect();
-        let all = !visible_ids.is_empty()
-            && visible_ids.iter().all(|id| self.selection.contains(id));
+        let all =
+            !visible_ids.is_empty() && visible_ids.iter().all(|id| self.selection.contains(id));
         let rise = (1.0 - appear) * motion::BOTTOM_TRAVEL;
         let label: SharedString = if count == 0 {
             "Tap photos to choose".into()
@@ -1815,34 +1832,31 @@ impl GalleryApp {
                     },
                 ))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(if count > 0 {
-                                    self.accent()
-                                } else {
-                                    self.secondary()
-                                })
-                                .truncate()
-                                .child(say(label)),
-                        ),
+                    div().flex_1().min_w_0().child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(if count > 0 {
+                                self.accent()
+                            } else {
+                                self.secondary()
+                            })
+                            .truncate()
+                            .child(say(label)),
+                    ),
                 )
-                .child(self.trash_pill(
-                    "selection-trash",
-                    "Trash",
-                    count > 0,
-                    cx,
-                    |this, cx| this.ask_trash(cx),
-                ))
-                .child(self.pill("selection-done", "Done", true, cx, |this, _, cx| {
-                    this.clear_selection();
-                    this.press = None;
-                    this.suppressed = None;
-                    cx.notify();
-                })),
+                .child(
+                    self.trash_pill("selection-trash", "Trash", count > 0, cx, |this, cx| {
+                        this.ask_trash(cx)
+                    }),
+                )
+                .child(
+                    self.pill("selection-done", "Done", true, cx, |this, _, cx| {
+                        this.clear_selection();
+                        this.press = None;
+                        this.suppressed = None;
+                        cx.notify();
+                    }),
+                ),
         )
     }
 
@@ -1883,7 +1897,11 @@ impl GalleryApp {
             .into_any_element()
     }
 
-    fn viewer_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    fn viewer_layer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
         let now = Instant::now();
         let appear = self.viewer_appear(now);
         let viewer = self.viewer.as_ref()?;
@@ -1896,7 +1914,10 @@ impl GalleryApp {
 
         let count = self.visible.len();
         let photo = self.photo_at(index)?.clone();
-        let previous = index.checked_sub(1).and_then(|ix| self.photo_at(ix)).cloned();
+        let previous = index
+            .checked_sub(1)
+            .and_then(|ix| self.photo_at(ix))
+            .cloned();
         let next = (index + 1 < count)
             .then(|| self.photo_at(index + 1).cloned())
             .flatten();
@@ -1987,24 +2008,21 @@ impl GalleryApp {
                 |_, _, _| {},
                 move |_bounds, _, window, _| {
                     let handle = handle.clone();
-                    window.on_mouse_event(
-                        move |event: &TouchDragEvent, phase, window, cx| {
-                            if phase != DispatchPhase::Bubble {
-                                return;
+                    window.on_mouse_event(move |event: &TouchDragEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Bubble {
+                            return;
+                        }
+                        if event.phase == TouchPhase::Started {
+                            let claimed = handle
+                                .update(cx, |this, _| this.viewer_touch_start(event))
+                                .unwrap_or(false);
+                            if claimed {
+                                window.prevent_default();
                             }
-                            if event.phase == TouchPhase::Started {
-                                let claimed = handle
-                                    .update(cx, |this, _| this.viewer_touch_start(event))
-                                    .unwrap_or(false);
-                                if claimed {
-                                    window.prevent_default();
-                                }
-                            } else {
-                                let _ = handle
-                                    .update(cx, |this, cx| this.viewer_touch_move(event, cx));
-                            }
-                        },
-                    );
+                        } else {
+                            let _ = handle.update(cx, |this, cx| this.viewer_touch_move(event, cx));
+                        }
+                    });
                 },
             )
             .absolute()
@@ -2062,9 +2080,12 @@ impl GalleryApp {
             .gap(px(6.))
             .opacity(opacity)
             .on_click(|_, _, cx| cx.stop_propagation())
-            .child(self.icon_button("viewer-back", Glyph::Builtin(Icon::Back), cx, |this, _, cx| {
-                this.close_viewer(cx)
-            }))
+            .child(self.icon_button(
+                "viewer-back",
+                Glyph::Builtin(Icon::Back),
+                cx,
+                |this, _, cx| this.close_viewer(cx),
+            ))
             .child(
                 div()
                     .flex_1()
@@ -2134,7 +2155,7 @@ impl GalleryApp {
                 Glyph::App(AppIcon::Edit),
                 true,
                 cx,
-                move |this, cx| this.open_editor(for_edit.clone(), cx),
+                move |this, cx| this.edit_external(for_edit.clone(), cx),
             ))
             .child(self.viewer_button(
                 "viewer-info",
@@ -2197,7 +2218,8 @@ impl Render for GalleryApp {
         let shown = self.selection_mode();
         if shown != self.select_shown {
             self.select_shown = shown;
-            self.select_spring.set_target(if shown { 1.0 } else { 0.0 }, now);
+            self.select_spring
+                .set_target(if shown { 1.0 } else { 0.0 }, now);
         }
         self.select_spring.advance(now);
         self.advance(now);
@@ -2207,14 +2229,8 @@ impl Render for GalleryApp {
         let top = self.top_bar(cx);
         let chips = self.chips(cx);
         let selection = self.selection_bar(cx);
-        let editing = self.editor.is_some();
-        let viewer = if editing {
-            None
-        } else {
-            self.viewer_layer(window, cx)
-        };
-        let sheet = if editing { None } else { self.sheet_layer(cx) };
-        let editor = self.editor_layer(cx);
+        let viewer = self.viewer_layer(window, cx);
+        let sheet = self.sheet_layer(cx);
 
         let mut root = div()
             .id("gallery-root")
@@ -2231,8 +2247,7 @@ impl Render for GalleryApp {
             .child(chips);
         root = root.when_some(selection, |root, bar| root.child(bar));
         root = root.when_some(viewer, |root, viewer| root.child(viewer));
-        root = root.when_some(sheet, |root, sheet| root.child(sheet));
-        root.when_some(editor, |root, editor| root.child(editor))
+        root.when_some(sheet, |root, sheet| root.child(sheet))
     }
 }
 
